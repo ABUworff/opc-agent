@@ -30,8 +30,9 @@
     "smoke:t7": "node scripts/smoke-t7.mjs",
     "smoke:t8": "node scripts/smoke-t8.mjs",
     "smoke:t9": "node scripts/smoke-t9.mjs",
+    "smoke:review": "node scripts/smoke-review.mjs",
     "smoke:frontend": "node scripts/smoke-frontend.mjs",
-    "smoke:all": "node --import tsx scripts/smoke.mjs && node scripts/smoke-t2.mjs && node scripts/smoke-t3.mjs && node scripts/smoke-t4.mjs && node scripts/smoke-t5.mjs && node scripts/smoke-t6.mjs && node scripts/smoke-t7.mjs && node scripts/smoke-t8.mjs && node scripts/smoke-t9.mjs && node scripts/smoke-frontend.mjs",
+    "smoke:all": "node --import tsx scripts/smoke.mjs && node scripts/smoke-t2.mjs && node scripts/smoke-t3.mjs && node scripts/smoke-t4.mjs && node scripts/smoke-t5.mjs && node scripts/smoke-t6.mjs && node scripts/smoke-t7.mjs && node scripts/smoke-t8.mjs && node scripts/smoke-t9.mjs && node scripts/smoke-review.mjs && node scripts/smoke-frontend.mjs",
     "typecheck": "tsc -p packages/shared/tsconfig.json --noEmit && tsc -p packages/backend/tsconfig.json --noEmit && tsc -p packages/frontend/tsconfig.json --noEmit"
   },
   "devDependencies": {

@@ -16,6 +16,8 @@ const steps = [
   ['smoke-t8.mjs', []],
   // T9 自带隔离后端与本地桩端点，不依赖 4317 上运行的后端。
   ['smoke-t9.mjs', []],
+  // 复核可重放与绑定验收同样自起隔离后端；前端 smoke 不在此列，避免打包验证误启 Electron。
+  ['smoke-review.mjs', []],
 ];
 for (const [file, prefix] of steps) {
   console.log(`\n===== ${file} =====`);
@@ -24,4 +26,4 @@ for (const [file, prefix] of steps) {
   });
   if (r.status !== 0) process.exit(r.status ?? 1);
 }
-console.log('\n[smoke:all] T1-T9 all passed');
+console.log('\n[smoke:all] T1-T9 + review all passed');
