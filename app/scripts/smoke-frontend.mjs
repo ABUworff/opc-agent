@@ -9,11 +9,13 @@
  *  4. 打开/定位失败反馈独立于审核摘要。
  *  5. audit 失败不隐藏 reviews；reviews 失败不清空已有列表。
  *  6. 刷新按钮同时刷新 health（面板连接状态跟随后端真实状态）。
- *  7. preload 对非 JSON 响应与超时给出可理解反馈。
+ *  7. preload 对非 JSON 响应与超时给出可理解反馈；200 零字节响应同样归类
+ *     E_BRIDGE_NOT_JSON（空响应），health/reviews/audit 不得把 null 当成功。
  *  8. contextBridge 结构化 rejection：直接调用一个 404 API，renderer 侧
  *     必须拿到 code=E_SESSION_NOT_FOUND 与 status=404，而不是只剩 message。
  *  9. 连接被掐断时给出可理解反馈，且列表保留。
- * 10. 切换视图后面板高度重算。
+ * 10. 切换视图前面板高度重算；切换前 Page.bringToFront 并确认 document.visibilityState=visible，
+ *     hidden 文档不应触发 View Transition 异常（全程零异常断言不放宽）。
  * 11. dev.mjs 冷启动：后端就绪后构建并拉起 Electron，且不再向任何 renderer 端口注入地址。
  *
  * 隔离要求：独立 dataRoot、后端端口、CDP 端口与 Electron profile；不写主检出 app/data。
@@ -160,6 +162,11 @@ async function startFaultProxy(upstream) {
     }
     if (mode === 'reviewsHtml' && url.pathname === '/api/reviews') {
       send(200, 'text/html; charset=utf-8', '<html><body>gateway ok</body></html>');
+      return;
+    }
+    if (mode === 'emptyBody' && ['/api/health', '/api/reviews', '/api/audit'].includes(url.pathname)) {
+      // 真实 HTTP 200 但零字节 body：renderer 不得把 null 当成功
+      send(200, 'application/json', '');
       return;
     }
     if (mode === 'dropAudit' && url.pathname === '/api/audit') {
@@ -372,6 +379,13 @@ async function main() {
       frontendRoot,
       `--remote-debugging-port=${cdpPort}`,
       `--user-data-dir=${profileDir}`,
+      // 验收窗口可能被其他窗口遮挡：Windows 的遮挡计算会把 document 判为 hidden，
+      // 让 View Transition 被中断，标准 smoke 就会偶发失败。关掉后台化/遮挡判定，
+      // 使 Page.bringToFront 后 document.visibilityState 真的是 visible。
+      '--disable-backgrounding-occluded-windows',
+      '--disable-renderer-backgrounding',
+      '--disable-background-timer-throttling',
+      '--disable-features=CalculateNativeWinOcclusion',
     ], { cwd: appRoot, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     const consume = (chunk) => { electronLog.text = (electronLog.text + chunk.toString()).slice(-40_000); };
     electron.stdout.on('data', consume);
@@ -409,6 +423,30 @@ async function main() {
     assert.match(rejection.message, /E_SESSION_NOT_FOUND/);
     assert.match(rejection.message, /HTTP 404/);
     ok('404 API 的 rejection 跨 contextBridge 保留 code=E_SESSION_NOT_FOUND、status=404，message 仍可读');
+
+    // ---------- 3.2 200 零字节响应不得当成功 ----------
+    await proxy.setMode('emptyBody');
+    const empty = await cdp.eval(`(async () => {
+      const calls = {
+        health: () => window.opc.health(),
+        reviews: () => window.opc.reviews('00000000-0000-0000-0000-000000000000', 'local'),
+        audit: () => window.opc.audit('00000000-0000-0000-0000-000000000000', 'local'),
+      };
+      const out = {};
+      for (const [name, fn] of Object.entries(calls)) {
+        try { out[name] = { resolved: true, value: await fn() }; }
+        catch (e) { out[name] = { resolved: false, message: String(e && e.message), code: e && e.code, status: e && e.status }; }
+      }
+      return out;
+    })()`);
+    for (const name of ['health', 'reviews', 'audit']) {
+      assert.equal(empty[name].resolved, false, `${name} 把 200 零字节响应当成了成功：${JSON.stringify(empty[name])}`);
+      assert.equal(empty[name].code, 'E_BRIDGE_NOT_JSON', `${name} 错误码不符：${JSON.stringify(empty[name])}`);
+      assert.equal(empty[name].status, 200, `${name} 应保留 HTTP 200：${JSON.stringify(empty[name])}`);
+      assert.match(empty[name].message, /空响应/, `${name} 提示应说明空响应：${JSON.stringify(empty[name])}`);
+    }
+    await proxy.setMode('ok');
+    ok('200 零字节响应：health/reviews/audit 全部 reject E_BRIDGE_NOT_JSON（status=200、提示空响应）');
 
     await waitFor('demo UI 渲染', () => cdp.eval(`document.querySelectorAll('.rail__btn').length >= 4`));
     assert.equal(await cdp.eval(`document.title`), 'Owner · 员工工作台（前端设计演示）');
@@ -517,6 +555,23 @@ async function main() {
     assert.ok((await cdp.eval(`document.querySelectorAll('#opc-reviews .opc-card').length`)) >= 1, 'reviews 读取失败时清空了已有列表');
     ok('reviews 返回非 JSON 时给出“不是 JSON（HTTP 200）”反馈，已有列表保留');
 
+    // ---------- 8.1 200 零字节：UI 明确报错，不当成功 ----------
+    await proxy.setMode('emptyBody');
+    await cdp.eval(`document.getElementById('opc-refresh').click()`);
+    await waitFor('零字节 UI 反馈', async () => {
+      const summary = await cdp.eval(`document.getElementById('opc-summary').textContent`);
+      const actionText = await cdp.eval(`document.getElementById('opc-action').textContent`);
+      return summary.includes('空响应') && actionText.includes('空响应') ? { summary, actionText } : null;
+    }, 15_000);
+    assert.ok((await cdp.eval(`document.querySelectorAll('#opc-reviews .opc-card').length`)) >= 1, '零字节响应后列表被清空');
+    await proxy.setMode('ok');
+    await cdp.eval(`document.getElementById('opc-refresh').click()`);
+    await waitFor('零字节后恢复', async () => {
+      const text = await cdp.eval(`document.getElementById('opc-summary').textContent`);
+      return text.startsWith('审核：') ? text : null;
+    }, 15_000);
+    ok('200 零字节在 UI 上明确报“空响应”，列表保留');
+
     // ---------- 9. 刷新按钮同时刷新 health ----------
     await proxy.setMode('health500');
     await cdp.eval(`document.getElementById('opc-refresh').click()`);
@@ -549,6 +604,16 @@ async function main() {
     ok('慢响应按 ' + REQUEST_TIMEOUT_MS + 'ms 超时并明确提示，列表保留');
 
     // ---------- 11. 视图切换后面板高度重算 ----------
+    // 标准 smoke 不能依赖窗口恰好在前台：先恢复窗口状态并 bringToFront，
+    // 再确认可见性，让 View Transition 在真实可见文档里走，而不是被 hidden 状态中断。
+    try {
+      const { windowId } = await cdp.send('Browser.getWindowForTarget', { targetId: target.id });
+      await cdp.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'normal' } });
+    } catch {
+      // 个别平台不支持窗口恢复；bringToFront + 可见性断言仍会给出明确结果
+    }
+    await cdp.send('Page.bringToFront');
+    await waitFor('页面可见', async () => (await cdp.eval('document.visibilityState')) === 'visible', 8000);
     const heightInChat = Number.parseFloat(await cdp.eval(`document.getElementById('opc-live').style.maxHeight`));
     assert.ok(heightInChat > 0, `聊天视图面板高度异常：${heightInChat}`);
     await cdp.eval(`document.querySelector('.rail__btn[data-id="settings"]').click()`);
@@ -559,7 +624,29 @@ async function main() {
     }, 8000);
     await cdp.eval(`document.querySelector('.rail__btn[data-id="chat"]').click()`);
     await waitFor('切回消息视图', async () => (await cdp.eval(`document.getElementById('app').dataset.view`)) === 'chat');
-    ok('切换看板/设置视图后面板高度按停靠区重算（' + heightInChat + 'px → 更高）');
+    ok('页面可见（Page.bringToFront）下切换视图，面板高度按停靠区重算（' + heightInChat + 'px → 更高）');
+
+    // ---------- 11.1 hidden 文档：跳过 View Transition 直接更新 ----------
+    const hiddenRun = await cdp.eval(`(async () => {
+      const orig = document.startViewTransition;
+      let calls = 0;
+      document.startViewTransition = function (...args) { calls++; return orig.apply(document, args); };
+      Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+      document.querySelector('.rail__btn[data-id="board"]').click();
+      await new Promise((r) => setTimeout(r, 300));
+      const after = document.getElementById('app').dataset.view;
+      document.startViewTransition = orig;
+      delete document.hidden;
+      delete document.visibilityState;
+      return { calls, after, visibleAgain: document.visibilityState };
+    })()`);
+    assert.equal(hiddenRun.after, 'board', `hidden 文档切换视图未生效：${JSON.stringify(hiddenRun)}`);
+    assert.equal(hiddenRun.calls, 0, `hidden 文档不应启动 View Transition：${JSON.stringify(hiddenRun)}`);
+    assert.equal(hiddenRun.visibleAgain, 'visible', '恢复可见性失败');
+    await cdp.eval(`document.querySelector('.rail__btn[data-id="chat"]').click()`);
+    await waitFor('切回消息视图', async () => (await cdp.eval(`document.getElementById('app').dataset.view`)) === 'chat');
+    ok('document.hidden 时跳过 View Transition 直接更新（0 次调用），恢复可见后切换正常');
 
     // ---------- 12. 无控制台异常 ----------
     const consoleErrors = cdp.consoleErrors();

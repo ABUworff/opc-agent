@@ -809,6 +809,25 @@ ul{padding-left:16px}
   function pushMsg(convId, m) { MSGS[convId].push(m); }
 
   function currentTheme() { return document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark'; }
+  function motionReduced() {
+    return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion:reduce)').matches);
+  }
+  /* 隐藏文档（最小化/后台窗口）里 View Transition 会以 InvalidStateError 中断；
+     此时直接更新，并吞掉 ready/finished 的 rejection，避免控制台出现未处理异常。
+     返回 true 表示已交给 View Transition，调用方不要再自己跑 run()。 */
+  function viewTransition(run) {
+    if (!document.startViewTransition || motionReduced() || document.hidden) return false;
+    try {
+      var t = document.startViewTransition(run);
+      if (t) {
+        if (t.ready && t.ready.catch) t.ready.catch(function () {});
+        if (t.finished && t.finished.catch) t.finished.catch(function () {});
+      }
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
   function applyTheme(next) {
     var root = document.documentElement;
     var run = function () {
@@ -816,9 +835,8 @@ ul{padding-left:16px}
       try { localStorage.setItem('owner-demo-theme', next); } catch (e) {}
       render();
     };
-    var reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion:reduce)').matches;
-    if (reduce) { run(); return; }
-    if (document.startViewTransition) { document.startViewTransition(run); return; }
+    if (viewTransition(run)) return;
+    if (motionReduced()) { run(); return; }
     root.classList.add('theme-anim');
     run();
     setTimeout(function () { root.classList.remove('theme-anim'); }, 460);
@@ -1596,8 +1614,7 @@ ul{padding-left:16px}
       state.themeFlash = false;
       state.mobile = target === 'office' ? 'office' : (target === 'chat' ? 'list' : 'main');
       var run = function () { render(); if (target === 'board') scrollSection(); };
-      var reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion:reduce)').matches;
-      if (document.startViewTransition && !reduce) { document.startViewTransition(run); } else { run(); }
+      if (!viewTransition(run)) run();
     } else if (act === 'desk') {
       var dk = desk(id);
       if (dk && dk.conv) {
@@ -1643,7 +1660,7 @@ ul{padding-left:16px}
       setTimeout(function () {
         if (!state.themeFlash) return;
         var off = function () { state.themeFlash = false; render(); };
-        if (document.startViewTransition) { document.startViewTransition(off); } else { off(); }
+        if (!viewTransition(off)) off();
       }, 1400);
     } else if (act === 'theme-set') {
       if (currentTheme() !== id) applyTheme(id);

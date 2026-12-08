@@ -9,6 +9,8 @@
  * 普通对象才是可克隆的结构化载荷。message 仍是一句人可读的话（含后端错误码
  * 与 HTTP 状态），所以 renderer 里 catch (err) { err.message } 的写法保持可用；
  * 排障需要的 err.code / err.status 也能真正到达 renderer。
+ * 零字节 / 空 body 的响应（包括 2xx）一律按非 JSON 处理并提示“空响应”，
+ * 绝不作为 null 成功返回。
  */
 import { contextBridge, ipcRenderer } from 'electron';
 
@@ -33,6 +35,15 @@ function brief(text: string): string {
   const flat = text.replace(/\s+/g, ' ').trim();
   if (!flat) return '空响应';
   return flat.length > 80 ? `${flat.slice(0, 80)}…` : flat;
+}
+
+function notJsonResponse(res: Response, detail: string): BridgeFailure {
+  const statusText = res.statusText ? ` ${res.statusText}` : '';
+  return bridgeFailure(
+    `后端返回的不是 JSON（HTTP ${res.status}${statusText}）：${detail}`,
+    'E_BRIDGE_NOT_JSON',
+    res.status,
+  );
 }
 
 async function request<T>(pathname: string, init?: RequestInit): Promise<T> {
@@ -61,17 +72,17 @@ async function request<T>(pathname: string, init?: RequestInit): Promise<T> {
   }
 
   let body: unknown;
+  // 零字节 200 不是成功：JSON.parse('') 会抛错，归类为 E_BRIDGE_NOT_JSON，
+  // 否则 renderer 会把 null 当结果用（health.ok / reviews.length 直接 TypeError）。
+  if (!text.trim()) throw notJsonResponse(res, '空响应');
   try {
-    body = text ? JSON.parse(text) : null;
+    body = JSON.parse(text);
   } catch {
     // 网关 502 / 代理返回 HTML / 空响应都可能走到这里，不能当成正常结果。
-    const statusText = res.statusText ? ` ${res.statusText}` : '';
-    throw bridgeFailure(
-      `后端返回的不是 JSON（HTTP ${res.status}${statusText}）：${brief(text)}`,
-      'E_BRIDGE_NOT_JSON',
-      res.status,
-    );
+    throw notJsonResponse(res, brief(text));
   }
+  // 文本是字面量 null 时同样不能当成功返回。
+  if (body === null) throw notJsonResponse(res, '空响应');
 
   const apiError = (body as { error?: { code?: string; message?: string } } | null)?.error;
   if (!res.ok) {
