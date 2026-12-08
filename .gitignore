@@ -11,7 +11,7 @@
 **/.vite/
 **/.pack-tmp/
 **/release/
-**/data/
+/app/data/
 **/target/
 
 design/shots/
