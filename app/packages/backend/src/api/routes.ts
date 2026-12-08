@@ -12,7 +12,6 @@ import {
   CreateSessionInput, TraceQueryInput, InjectEventApiInput, SimulateOutreachInput,
   type HealthOutput,
 } from '@opc-agent/shared';
-import { getTool } from '../tools/registry.js';
 import { queryTraces } from '../trace/tracer.js';
 import { getSession, createSession } from '../session/session.js';
 import { ensureTenant } from '../data/tenant.js';
@@ -25,6 +24,14 @@ const validateCreateSession = ajv.compile(CreateSessionInput);
 const validateTraceQuery = ajv.compile(TraceQueryInput);
 const validateInjectEvent = ajv.compile(InjectEventApiInput);
 const validateSimulateOutreach = ajv.compile(SimulateOutreachInput);
+
+/**
+ * HTTP /api/tools/invoke 只暴露 6 个外部基础工具。
+ * 系统 / 审核 / 记忆工具（trace_write、checkpoint_write、send_message、audit_check、memory_* …）
+ * 只能通过各自内部接口调用，避免外部请求伪造 trace/checkpoint/消息等内部状态。
+ */
+const HTTP_EXPOSED_TOOLS = new Set(['read', 'write', 'glob', 'grep', 'pwsh', 'cu']);
+const TENANT_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 
 export interface RouteContext {
   version: string;
@@ -47,7 +54,7 @@ const routes: Record<string, Partial<Record<string, Route>>> = {
   '/api/sessions': {
     GET: async (_req, res, url) => {
       const tenantId = url.searchParams.get('tenant_id') ?? '';
-      if (!/^[A-Za-z0-9_-]{1,64}$/.test(tenantId)) {
+      if (!TENANT_ID_PATTERN.test(tenantId)) {
         sendJson(res, 400, { error: { code: 'E_TENANT_ID_INVALID', message: 'tenant_id 必填且只能含字母数字 _-' } });
         return;
       }
@@ -66,20 +73,37 @@ const routes: Record<string, Partial<Record<string, Route>>> = {
         sendJson(res, 400, { error: { code: 'E_SCHEMA_INVALID', message: ajv.errorsText(validateCreateSession.errors) } });
         return;
       }
-      const tool = getTool('session_create');
-      if (!tool) { sendJson(res, 500, { error: { code: 'E_TOOL_MISSING', message: 'session_create 未注册' } }); return; }
-      const session = await tool.run(body as { tenant_id: string }, {
-        sessionId: '', tenantId: body.tenant_id as string, tenantDir: '',
-        emit: () => {},
+      const input = body as Static<typeof CreateSessionInput>;
+      // 统一走 invoke（唯一工具出口）：输入契约、trace、错误归类都不再绕过。
+      // session 尚不存在，trace 无处归属，与工具自身失败分支一致记到 bootstrap；
+      // maxRetries=0：建会话有副作用，重试可能重复创建。
+      const { invokeByName } = await import('../tools/invoke.js');
+      const result = await invokeByName<{ session_id: string }>('session_create', input, {
+        sessionId: 'bootstrap',
+        tenantId: input.tenant_id,
+        tenantDir: path.join(getDb().dataRoot, 'tenants', input.tenant_id),
+        shard: 'system',
+        maxRetries: 0,
       });
+      if (!result.ok) {
+        sendJson(res, result.error.code === 'E_TOOL_MISSING' ? 500 : 400, result);
+        return;
+      }
+      // 公开响应结构不变：仍返回完整 session 对象，从库里读，不依赖工具输出字段增减。
+      const session = getSession(result.output.session_id, input.tenant_id) ?? result.output;
       sendJson(res, 201, session);
     },
   },
   '/api/sessions/:id': {
     GET: async (_req, res, url) => {
-      const id = url.pathname.split('/')[3];
-      const tenantId = url.searchParams.get('tenant_id') ?? undefined;
-      const session = getSession(id ?? '', tenantId);
+      const id = url.pathname.split('/')[3] ?? '';
+      const tenantId = url.searchParams.get('tenant_id') ?? '';
+      // tenant_id 必填：缺省时不能退化成“按 session_id 全局查”，否则可跨租户读取。
+      if (!TENANT_ID_PATTERN.test(tenantId)) {
+        sendJson(res, 400, { error: { code: 'E_TENANT_ID_INVALID', message: 'tenant_id 必填且只能含字母数字 _-' } });
+        return;
+      }
+      const session = getSession(id, tenantId);
       if (!session) { sendJson(res, 404, { error: { code: 'E_SESSION_NOT_FOUND', message: `未找到 session ${id}` } }); return; }
       sendJson(res, 200, session);
     },
@@ -376,9 +400,11 @@ const routes: Record<string, Partial<Record<string, Route>>> = {
         body.session_id, body.tenant_id, body.item_key, body.decision, body.reason ?? '',
       );
       // 决策理由只以抽象类别+原文进入本租户记忆（已过敏感扫描），不存产物全文。
+      // invoke 不抛异常：ok:false 必须显式暴露为 memory_warning，不能当作成功静默吞掉。
+      let memoryWarning: string | null = null;
       try {
         const { invokeByName } = await import('../tools/invoke.js');
-        await invokeByName('memory_message', {
+        const memoryResult = await invokeByName('memory_message', {
           type: 'memory.write.request',
           payload: {
             category: body.decision === 'approved' ? 'decision_reason' : 'review_method',
@@ -395,10 +421,15 @@ const routes: Record<string, Partial<Record<string, Route>>> = {
           tenantDir: path.join(getDb().dataRoot, 'tenants', body.tenant_id, 'memory'),
           shard: 'memory', maxRetries: 0,
         });
+        if (!memoryResult.ok) {
+          memoryWarning = `${memoryResult.error.code}: ${memoryResult.error.message}`;
+        }
       } catch (memoryError) {
+        memoryWarning = memoryError instanceof Error ? memoryError.message : String(memoryError);
+      }
+      if (memoryWarning) {
         // 复核决定已生效，记忆失败不能伪装成决定失败；明确返回 memory_warning 供修复/补记。
-        const message = memoryError instanceof Error ? memoryError.message : String(memoryError);
-        sendJson(res, 200, { review: record, memory_warning: message, publish_allowed: false });
+        sendJson(res, 200, { review: record, memory_warning: memoryWarning, publish_allowed: false });
         return;
       }
       sendJson(res, 200, { review: record, publish_allowed: false, manual_delivery_only: true });
@@ -453,6 +484,16 @@ const routes: Record<string, Partial<Record<string, Route>>> = {
       };
       if (!body.tool || !body.session_id || !body.tenant_id) {
         sendJson(res, 400, { error: { code: 'E_MISSING_FILTER', message: 'tool / session_id / tenant_id 必填' } });
+        return;
+      }
+      // 只暴露外部基础工具；内部系统/审核/记忆工具走各自接口，禁止借本入口伪造内部状态。
+      if (!HTTP_EXPOSED_TOOLS.has(body.tool)) {
+        sendJson(res, 400, {
+          error: {
+            code: 'E_TOOL_NOT_EXPOSED',
+            message: `工具 ${body.tool} 不对 HTTP 暴露；系统/审核/记忆工具只能通过各自内部接口调用`,
+          },
+        });
         return;
       }
       // 强制校验 session 归属，防跨租户调用工具
@@ -533,7 +574,8 @@ export async function handleRequest(req: IncomingMessage, res: ServerResponse, c
           || code.startsWith('E_REVIEW_') || code.startsWith('E_MEMORY_')
           || code.startsWith('E_CHECKPOINT_') || code.startsWith('E_PLAN_')
           || code.startsWith('E_TASKS_')
-          || code === 'E_BODY_TOO_LARGE' ? 400
+          || code === 'E_SESSION_NOT_EVENT_TARGET'
+          || code === 'E_BODY_TOO_LARGE' || code === 'E_BAD_JSON' ? 400
           : 500;
     sendJson(res, status, { error: { code, message } });
   }
@@ -549,7 +591,13 @@ async function readBody(req: IncomingMessage): Promise<unknown> {
     chunks.push(buf);
   }
   if (!chunks.length) return {};
-  return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  const raw = Buffer.concat(chunks).toString('utf8');
+  try {
+    return JSON.parse(raw);
+  } catch {
+    // 非法 JSON 是调用方错误，必须 400 而不是落到 500 E_INTERNAL。
+    throw new Error('E_BAD_JSON: 请求体不是合法 JSON');
+  }
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {

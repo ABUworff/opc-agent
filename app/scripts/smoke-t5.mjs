@@ -5,10 +5,15 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const BASE = process.env.OPC_URL ?? 'http://127.0.0.1:4317';
 const DATA_ROOT = path.resolve(process.env.OPC_DATA_DIR ?? path.join(process.cwd(), 'data'));
+const APP_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const BACKEND_SRC = path.join(APP_ROOT, 'packages/backend/src');
 const RUN = Date.now();
 const PHONE = '13812345678';
 let passed = 0;
@@ -94,14 +99,65 @@ async function audit(t, sid, c, patch = {}) {
 }
 
 async function writeArtifact(t, sid, c, patch = {}) {
-  return invoke(t, sid, 'write_artifact', {
+  // write_artifact 是 dev 分片的内部工具，HTTP /api/tools/invoke 已不暴露（M5 收敛）。
+  // 门禁仍必须真实执行：用真实 in-process invoke（真实 registry / Ajv / SQLite / 文件守卫），
+  // 不 mock 工具，也不把断言放宽成 E_TOOL_NOT_EXPOSED。
+  const result = invokeInProcess('write_artifact', {
     plan_path: c.planPath,
     dispatch_seq: c.input.dispatch_seq,
     draft_path: c.draftPath,
     final_path: c.finalPath,
     content_sha256: c.hash,
     ...patch,
+  }, {
+    sessionId: sid,
+    tenantId: t,
+    tenantDir: path.join(DATA_ROOT, 'tenants', t),
+    maxRetries: 0,
+    backoffMs: 0,
   });
+  return { status: result.ok ? 200 : 400, body: result };
+}
+
+/**
+ * 真实 in-process invoke 探针：跑在独立 Node 进程里，直接加载后端 TS 源（tsx），
+ * 用同一个 dataRoot 打开真实 SQLite / 审计记录 / 租户目录，执行统一 invoke。
+ * 与 HTTP 的唯一区别是入口（不经路由白名单），工具、契约、trace、守卫全部真实。
+ */
+const PROBE_FILE = path.join(
+  fs.mkdtempSync(path.join(os.tmpdir(), 'opc-t5-invoke-')), 'invoke-probe.mjs',
+);
+const backendModule = (rel) => pathToFileURL(path.join(BACKEND_SRC, rel)).href;
+fs.writeFileSync(PROBE_FILE, `
+const { initDb, closeDb } = await import(${JSON.stringify(backendModule('data/db.ts'))});
+const { loadTools } = await import(${JSON.stringify(backendModule('tools/registry.ts'))});
+const { invokeByName } = await import(${JSON.stringify(backendModule('tools/invoke.ts'))});
+initDb(process.env.OPC_PROBE_DATA_ROOT);
+await loadTools(${JSON.stringify(path.join(BACKEND_SRC, 'tools'))});
+const task = JSON.parse(process.env.OPC_PROBE_TASK);
+const result = await invokeByName(task.tool, task.input, task.opts);
+closeDb();
+process.stdout.write('__PROBE__' + JSON.stringify(result));
+`, 'utf8');
+process.on('exit', () => {
+  try { fs.rmSync(path.dirname(PROBE_FILE), { recursive: true, force: true }); } catch { /* 临时目录 */ }
+});
+
+function invokeInProcess(tool, input, opts) {
+  const r = spawnSync(process.execPath, ['--import', 'tsx', PROBE_FILE], {
+    cwd: APP_ROOT,
+    env: {
+      ...process.env,
+      OPC_PROBE_DATA_ROOT: DATA_ROOT,
+      OPC_PROBE_TASK: JSON.stringify({ tool, input, opts }),
+    },
+    encoding: 'utf8',
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  assert.equal(r.status, 0, `in-process invoke 失败（status=${r.status}）：${r.stderr || r.stdout}`);
+  const line = String(r.stdout ?? '').split(/\r?\n/).find((l) => l.startsWith('__PROBE__'));
+  assert.ok(line, `in-process invoke 未返回结果：${r.stdout}\n${r.stderr}`);
+  return JSON.parse(line.slice('__PROBE__'.length));
 }
 
 function auditOutputOf(r) {
@@ -131,6 +187,16 @@ async function main() {
     assert.match(r.body.error.code, /E_AUDIT_APPROVAL_REQUIRED|E_TOOL_FAILED/);
     assertAbsent(c.finalPath);
     ok('未审核直接 write_artifact 被拒，正式文件不存在');
+
+    // HTTP 入口不再暴露 write_artifact：外部请求必须被白名单挡下（安全边界单独断言）
+    const viaHttp = await invoke(t, sid, 'write_artifact', {
+      plan_path: c.planPath, dispatch_seq: c.input.dispatch_seq,
+      draft_path: c.draftPath, final_path: c.finalPath, content_sha256: c.hash,
+    });
+    assert.equal(viaHttp.status, 400);
+    assert.equal(viaHttp.body.error.code, 'E_TOOL_NOT_EXPOSED');
+    assertAbsent(c.finalPath);
+    ok('write_artifact 不对 HTTP 暴露（E_TOOL_NOT_EXPOSED），正式文件不存在');
 
     const bypass = await invoke(t, sid, 'write', { path: c.finalPath, content: '绕过审核', mode: 'create' });
     assert.equal(bypass.status, 400);
