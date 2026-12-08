@@ -32,22 +32,39 @@ export interface CuAdapter {
 /** 急停状态：全局，所有 adapter 共享停止语义 */
 let stopped = false;
 
+/**
+ * relay-cu 实际提供的 9 个 MCP 工具里没有窗口查询与剪贴板读写；
+ * 这两个 op 在所有 adapter 上都必须显式失败，不允许伪装成 observe。
+ */
+const UNSUPPORTED_OPS = new Map<CuOp, string>([
+  ['window', 'relay-cu 无独立窗口查询工具；窗口信息取 observe 返回的元素树中 role=window 的元素'],
+  ['clipboard', 'relay-cu 无剪贴板读写工具；请用 click/type/key 直接操作，或由人工处理'],
+]);
+
+function unsupportedOpError(op: CuOp, detail: string): Error {
+  return new Error(`E_CU_OP_UNSUPPORTED: op=${op} 不受支持：${detail}`);
+}
+
+/** 在交给任何 adapter 之前先做能力校验，保证 mock/relay 两条路径语义一致 */
+export function assertCuOpSupported(op: CuOp): void {
+  const detail = UNSUPPORTED_OPS.get(op);
+  if (detail) throw unsupportedOpError(op, detail);
+}
+
 /** 默认 mock adapter：真实走一遍调用链，但不操作真实桌面（演习语义：流程真、数据假） */
 export const mockAdapter: CuAdapter = {
   name: 'mock',
   async execute(req) {
     if (stopped) throw new Error('E_STOPPED: CU 已急停');
+    assertCuOpSupported(req.op);
     switch (req.op) {
       case 'observe':
         return { result: { windows: [{ title: req.expectedWindow ?? 'MockWindow', focused: true }] }, window: req.expectedWindow ?? 'MockWindow' };
       case 'screenshot':
         return { result: { width: 1920, height: 1080 }, imagePath: '/mock/screenshot.png', window: req.expectedWindow ?? 'MockWindow' };
-      case 'window':
-        return { result: { title: req.expectedWindow ?? 'MockWindow' }, window: req.expectedWindow ?? 'MockWindow' };
       case 'click':
       case 'type':
       case 'key':
-      case 'clipboard':
       case 'drag':
         return { result: { applied: true, target: req.target ?? null }, window: req.expectedWindow ?? 'MockWindow' };
       default:

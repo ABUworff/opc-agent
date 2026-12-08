@@ -29,6 +29,7 @@ export const tool: ToolDefinition<In, Out> = {
     { code: 'E_BAD_REGEX', meaning: '正则表达式非法' },
     { code: 'E_TIMEOUT', meaning: '搜索超时' },
     { code: 'E_ROOT_OUT_OF_SCOPE', meaning: '根目录不在允许范围' },
+    { code: 'E_PATH_OUT_OF_SCOPE', meaning: '根目录越出租户目录' },
   ],
   retryable: true,
   run: async (input, ctx) => {
