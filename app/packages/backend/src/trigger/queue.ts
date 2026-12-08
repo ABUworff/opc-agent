@@ -6,12 +6,16 @@
  * - 事件先落 events 表（status=pending），再分发给 processor
  * - processor 由 T3 部门链注册，本文件不含业务逻辑（分片约束）
  * - 因果链靠 session→shard→tool trace 三件套，不引入额外 id
+ * - 同一事件（tenant+session+seq）用处理占位互斥：入队自动处理与 drain 并发时
+ *   handler 只执行一次；占位不落库，重启后 pending/failed 照旧重放
+ * - 业务事件只接受 kind=business 的业务 session，agent/memory 内部会话拒绝注入
  */
 import { EventEmitter } from 'node:events';
-import type { DomainEvent, EventActor, EventKind, InjectEventInput } from '@opc-agent/shared';
+import type { DomainEvent, EventActor, EventKind, InjectEventInput, Session } from '@opc-agent/shared';
 import { getDb, tx } from '../data/db.js';
 import { writeTrace } from '../trace/tracer.js';
 import { getSession } from '../session/session.js';
+import { isMemorySession } from '../agents/memory/store.js';
 import { scanSensitiveValue } from '../agents/audit/sensitive.js';
 
 /** 事件处理器：T3 部门链注册，返回处理结果写入 payload */
@@ -23,6 +27,27 @@ export interface StoredEvent extends DomainEvent {
 class EventQueue extends EventEmitter {
   private static instance: EventQueue | null = null;
   private processor: EventProcessor | null = null;
+  /**
+   * 处理占位：同一事件同一时刻只允许一个 handler 在跑。入队自动处理与 drain
+   * 撞上同一事件时，后到者等待占位结束并返回 false（本次没有执行 handler）。
+   * 只按事件加锁：部门链 handler 内部会再入队并同步处理下一环，session 级锁会自锁。
+   * 占位不落库，重启后为空，pending/failed 事件照旧重放；慢模型、失败重试语义不变。
+   */
+  private inFlight = new Map<string, Promise<boolean>>();
+
+  /** 业务事件只能落在业务 session：agent/memory 内部会话走消息总线，不进事件队列 */
+  private assertEventTarget(sessionId: string, tenantId: string): Session {
+    // 队列层也强制校验归属，防止未来新增 HTTP/CLI 调用方绕过 routes。
+    const session = getSession(sessionId, tenantId);
+    if (!session) {
+      throw new Error('E_SESSION_NOT_FOUND: session 不属于该租户或不存在，禁止入队');
+    }
+    if (session.kind !== 'business' || isMemorySession(sessionId, tenantId)) {
+      const target = session.kind !== 'business' ? `kind=${session.kind}` : 'memory session';
+      throw new Error(`E_SESSION_NOT_EVENT_TARGET: 目标 session 不是业务会话（${target}），禁止入队业务事件`);
+    }
+    return session;
+  }
 
   static get(): EventQueue {
     if (!EventQueue.instance) EventQueue.instance = new EventQueue();
@@ -50,10 +75,8 @@ class EventQueue extends EventEmitter {
     sessionId: string,
     autoProcess = true
   ): Promise<DomainEvent> {
-    // 队列层也强制校验归属，防止未来新增 HTTP/CLI 调用方绕过 routes。
-    if (!getSession(sessionId, input.tenant_id)) {
-      throw new Error('E_SESSION_NOT_FOUND: session 不属于该租户或不存在，禁止入队');
-    }
+    // 归属 + 会话类型前置校验：拒绝时事件未落库、未写 trace，零副作用。
+    this.assertEventTarget(sessionId, input.tenant_id);
     // 来客原始内容先于事件落库拦截。内部事件会携带审计证据/方案摘要，
     // 不能把规则编号中的 "token" 等词误判为秘密；产物正文由 audit + trace 脱敏覆盖。
     if (input.kind === 'lead.inbound' || input.kind === 'lead.outreach') {
@@ -103,11 +126,26 @@ class EventQueue extends EventEmitter {
   }
 
   /** 分发单个事件给 processor；无 processor 时保持 pending（T3 接入前可安全入队） */
-  async process(event: DomainEvent): Promise<boolean> {
-    if (!this.processor) return false;
+  process(event: DomainEvent): Promise<boolean> {
+    if (!this.processor) return Promise.resolve(false);
+    const key = eventKey(event);
+    const running = this.inFlight.get(key);
+    // 已有处理占位：等待其结束（保持 drain 的处理顺序），但本次调用不重复执行 handler。
+    if (running) return running.then(() => false);
+    const run = this.runProcess(event).finally(() => this.inFlight.delete(key));
+    this.inFlight.set(key, run);
+    return run;
+  }
+
+  private async runProcess(event: DomainEvent): Promise<boolean> {
+    const processor = this.processor;
+    if (!processor) return false;
+    // 占位建立后重读库内状态：drain 可能拿着入队处理前的 pending 行快照，
+    // 而该事件已被自动处理完成，此时不能再跑一次 handler。
+    if (this.readStatus(event) === 'processed') return false;
     const start = performance.now();
     try {
-      const result = await this.processor(event);
+      const result = await processor(event);
       this.markStatus(event, 'processed', result);
       writeTrace({
         session_id: event.session_id,
@@ -142,6 +180,9 @@ class EventQueue extends EventEmitter {
 
   /** 重放 pending/failed 事件（T7 checkpoint 续跑的基础） */
   async drain(sessionId: string, tenantId: string): Promise<number> {
+    // 历史版本可能把业务事件注入过 agent/memory 会话；重放同样拒绝，
+    // 否则续跑会把嵌套业务链重新跑一遍。
+    this.assertEventTarget(sessionId, tenantId);
     const rows = getDb().sqlite
       .prepare("SELECT * FROM events WHERE session_id = ? AND tenant_id = ? AND status IN ('pending','failed') ORDER BY seq ASC")
       .all(sessionId, tenantId) as Array<Record<string, unknown>>;
@@ -158,6 +199,10 @@ class EventQueue extends EventEmitter {
         payload: stripProcessingResult(JSON.parse(String(r.payload))),
         at: String(r.at),
       };
+      // 扫描快照可能已过期：并发 drain 或入队自动处理已经接管该事件。
+      // 正在处理中的由占位方负责；已处理完的不再计数，更不能把结果覆盖成 skipped。
+      if (this.inFlight.has(eventKey(event))) continue;
+      if (this.readStatus(event) === 'processed') continue;
       // 已有更晚的成功后继说明该失败步骤的产物已被人工/后续恢复接管，
       // 不回退重跑，避免重复方案/派活/产物。
       // 仅当该事件已经产生成功后继时跳过；不能因为存在无关的 health.ping
@@ -199,6 +244,13 @@ class EventQueue extends EventEmitter {
     }));
   }
 
+  private readStatus(event: DomainEvent): string | null {
+    const row = getDb().sqlite
+      .prepare('SELECT status FROM events WHERE session_id = ? AND tenant_id = ? AND seq = ?')
+      .get(event.session_id, event.tenant_id, event.seq) as { status: string } | undefined;
+    return row?.status ?? null;
+  }
+
   private markStatus(event: DomainEvent, status: string, result: Record<string, unknown>): void {
     tx(() => {
       getDb().sqlite
@@ -220,4 +272,9 @@ const NEXT_BUSINESS_KIND: Partial<Record<EventKind, EventKind>> = {
 function stripProcessingResult(payload: Record<string, unknown>): Record<string, unknown> {
   const { _result: _ignored, ...input } = payload;
   return input;
+}
+
+/** 处理占位键：tenant + session + seq 才能唯一标识一条事件 */
+function eventKey(event: Pick<DomainEvent, 'tenant_id' | 'session_id' | 'seq'>): string {
+  return `${event.tenant_id}\u0000${event.session_id}\u0000${event.seq}`;
 }
