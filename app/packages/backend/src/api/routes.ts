@@ -574,6 +574,7 @@ export async function handleRequest(req: IncomingMessage, res: ServerResponse, c
           || code.startsWith('E_REVIEW_') || code.startsWith('E_MEMORY_')
           || code.startsWith('E_CHECKPOINT_') || code.startsWith('E_PLAN_')
           || code.startsWith('E_TASKS_')
+          || code === 'E_SESSION_NOT_EVENT_TARGET'
           || code === 'E_BODY_TOO_LARGE' || code === 'E_BAD_JSON' ? 400
           : 500;
     sendJson(res, status, { error: { code, message } });

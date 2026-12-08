@@ -4,11 +4,16 @@
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const BASE = process.env.OPC_URL ?? 'http://127.0.0.1:4317';
 const DATA_ROOT = path.resolve(process.env.OPC_DATA_DIR ?? path.join(process.cwd(), 'data'));
+const APP_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const BACKEND_SRC = path.join(APP_ROOT, 'packages/backend/src');
 const RUN = Date.now();
 const SECRET_PHONE = '13987654321';
 let passed = 0;
@@ -32,6 +37,53 @@ async function invoke(t, sid, tool, input) {
   return req('/api/tools/invoke', {
     method: 'POST', body: JSON.stringify({ tool, input, session_id: sid, tenant_id: t }),
   });
+}
+
+/**
+ * memory_write / memory_read 是内部记忆工具，HTTP /api/tools/invoke 已不暴露（M5 收敛）。
+ * 工具级门禁仍要真实覆盖：用真实 in-process invoke（真实 registry / Ajv / SQLite / 租户目录），
+ * 不经 HTTP、不 mock，也不把断言放宽成 E_TOOL_NOT_EXPOSED。
+ */
+const PROBE_FILE = path.join(
+  fs.mkdtempSync(path.join(os.tmpdir(), 'opc-t6-invoke-')), 'invoke-probe.mjs',
+);
+const backendModule = (rel) => pathToFileURL(path.join(BACKEND_SRC, rel)).href;
+fs.writeFileSync(PROBE_FILE, `
+const { initDb, closeDb } = await import(${JSON.stringify(backendModule('data/db.ts'))});
+const { loadTools } = await import(${JSON.stringify(backendModule('tools/registry.ts'))});
+const { invokeByName } = await import(${JSON.stringify(backendModule('tools/invoke.ts'))});
+initDb(process.env.OPC_PROBE_DATA_ROOT);
+await loadTools(${JSON.stringify(path.join(BACKEND_SRC, 'tools'))});
+const task = JSON.parse(process.env.OPC_PROBE_TASK);
+const result = await invokeByName(task.tool, task.input, task.opts);
+closeDb();
+process.stdout.write('__PROBE__' + JSON.stringify(result));
+`, 'utf8');
+process.on('exit', () => {
+  try { fs.rmSync(path.dirname(PROBE_FILE), { recursive: true, force: true }); } catch { /* 临时目录 */ }
+});
+
+function invokeInProcess(tool, input, opts) {
+  const r = spawnSync(process.execPath, ['--import', 'tsx', PROBE_FILE], {
+    cwd: APP_ROOT,
+    env: {
+      ...process.env,
+      OPC_PROBE_DATA_ROOT: DATA_ROOT,
+      OPC_PROBE_TASK: JSON.stringify({ tool, input, opts }),
+    },
+    encoding: 'utf8',
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  assert.equal(r.status, 0, `in-process invoke 失败（status=${r.status}）：${r.stderr || r.stdout}`);
+  const line = String(r.stdout ?? '').split(/\r?\n/).find((l) => l.startsWith('__PROBE__'));
+  assert.ok(line, `in-process invoke 未返回结果：${r.stdout}\n${r.stderr}`);
+  return JSON.parse(line.slice('__PROBE__'.length));
+}
+function memoryInvokeOpts(t, sid) {
+  return {
+    sessionId: sid, tenantId: t, tenantDir: path.join(DATA_ROOT, 'tenants', t),
+    shard: 'memory', maxRetries: 0, backoffMs: 0,
+  };
 }
 async function message(t, sid, type, payload) {
   return req('/api/memory', {
@@ -82,14 +134,19 @@ async function main() {
   assert.equal(session.body.status, 'running');
   ok('每租户独立 memory session 已登记，空读取返回 []');
 
-  // 2. 业务会话不能直接 memory_write
-  const direct = await invoke(t, sid, 'memory_write', {
+  // 2. 业务会话不能直接 memory_write：HTTP 不暴露 + 工具身份门禁真实拒绝
+  const directHttp = await invoke(t, sid, 'memory_write', {
     category: 'user_experience', key: 'direct', value: '不应写入',
   });
-  assert.equal(direct.status, 400);
-  assert.match(direct.body.error.code, /E_MEMORY_WRITE_FORBIDDEN|E_TOOL_FAILED/);
+  assert.equal(directHttp.status, 400);
+  assert.equal(directHttp.body.error.code, 'E_TOOL_NOT_EXPOSED');
+  const direct = invokeInProcess('memory_write', {
+    category: 'user_experience', key: 'direct', value: '不应写入',
+  }, memoryInvokeOpts(t, sid));
+  assert.equal(direct.ok, false, JSON.stringify(direct));
+  assert.equal(direct.error.code, 'E_MEMORY_WRITE_FORBIDDEN');
   assert.equal((await list(t, sid, '&key=direct')).body.memories.length, 0);
-  ok('HTTP/业务 session 直接 memory_write 被拒');
+  ok('memory_write 不对 HTTP 暴露；真实 in-process 身份门禁拒绝业务 session 直写');
 
   // 3. 经 memory_message 写入
   const write = await message(t, sid, 'memory.write.request', {
@@ -176,9 +233,20 @@ async function main() {
     }),
   });
   assert.equal(wrongSession.status, 404);
-  const readByOther = await invoke(t, otherSid, 'memory_read', {});
-  assert.equal(readByOther.status, 404);
-  ok('跨租户记忆不可见，session/tenant 不匹配被拒');
+  const readByOtherHttp = await invoke(t, otherSid, 'memory_read', {});
+  assert.equal(readByOtherHttp.status, 400);
+  assert.equal(readByOtherHttp.body.error.code, 'E_TOOL_NOT_EXPOSED');
+  // 真实工具读取按 ctx.tenantId 隔离：other 租户只能读到自己的空记忆。
+  const readAsOther = invokeInProcess('memory_read', {}, memoryInvokeOpts(other, otherSid));
+  assert.equal(readAsOther.ok, true, JSON.stringify(readAsOther));
+  assert.deepEqual(readAsOther.output.memories, []);
+  assert.equal(readAsOther.output.memory_session_id, `memory-${other}`);
+  // 本租户读取真实返回最新版本（正向覆盖保留，不因 HTTP 收敛而丢失）。
+  const readAsOwner = invokeInProcess('memory_read', { key: 'review.no-publish' }, memoryInvokeOpts(t, sid));
+  assert.equal(readAsOwner.ok, true, JSON.stringify(readAsOwner));
+  assert.equal(readAsOwner.output.memories.length, 1);
+  assert.match(readAsOwner.output.memories[0].value, /审核未过不能批准/);
+  ok('memory_read 不对 HTTP 暴露；真实 in-process 读取按租户隔离且返回本租户最新版本');
 
   // 8. 版本文件真实存在，消息表只存元数据
   const files = memoryFiles(t);

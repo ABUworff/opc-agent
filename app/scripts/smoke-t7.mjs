@@ -5,7 +5,10 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const BASE = process.env.OPC_URL ?? 'http://127.0.0.1:4317';
 const DATA_ROOT = path.resolve(process.env.OPC_DATA_DIR ?? path.join(process.cwd(), 'data'));
@@ -207,6 +210,49 @@ async function main() {
   const forgedMemory = await req(`/api/memory?session_id=${sid2}&tenant_id=${T}&key=forged`);
   assert.equal(forgedMemory.body.memories.length, 0);
   ok('trace_write/send_message/memory_*/audit_check/tool_search 不对 HTTP 暴露，无伪造内部状态');
+
+  // ---------- 4.55 E_SESSION_NOT_EVENT_TARGET 的 HTTP 状态映射 ----------
+  // 该错误由 trigger 分片（M8）在事件目标不是业务会话时抛出；routes 必须映射成 400（不是 500）。
+  // 直接对 handleRequest 注入该错误，覆盖“任何路径抛出都必须 400”的映射契约；
+  // 端到端的目标校验行为由 M8 的 smoke-t2 覆盖。
+  {
+    const appRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    const probeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opc-t7-http-map-'));
+    const probeFile = path.join(probeDir, 'http-map-probe.mjs');
+    const routesUrl = pathToFileURL(path.join(appRoot, 'packages/backend/src/api/routes.ts')).href;
+    fs.writeFileSync(probeFile, `
+const { handleRequest } = await import(${JSON.stringify(routesUrl)});
+const res = {
+  status: 0, headers: null, body: null,
+  writeHead(status, headers) { this.status = status; this.headers = headers; },
+  end(payload) { this.body = payload; },
+};
+const req = {
+  method: 'POST',
+  url: '/api/events',
+  [Symbol.asyncIterator]() {
+    return {
+      next: async () => {
+        throw new Error('E_SESSION_NOT_EVENT_TARGET: 目标 session 不是业务会话（kind=agent），禁止入队业务事件');
+      },
+    };
+  },
+};
+await handleRequest(req, res, { version: 'probe' });
+process.stdout.write('__PROBE__' + JSON.stringify({ status: res.status, body: JSON.parse(res.body) }));
+`, 'utf8');
+    const probe = spawnSync(process.execPath, ['--import', 'tsx', probeFile], {
+      cwd: appRoot, encoding: 'utf8',
+    });
+    fs.rmSync(probeDir, { recursive: true, force: true });
+    assert.equal(probe.status, 0, `HTTP 映射探针失败：${probe.stderr || probe.stdout}`);
+    const line = String(probe.stdout ?? '').split(/\r?\n/).find((l) => l.startsWith('__PROBE__'));
+    assert.ok(line, `HTTP 映射探针未输出结果：${probe.stdout}\n${probe.stderr}`);
+    const mapped = JSON.parse(line.slice('__PROBE__'.length));
+    assert.equal(mapped.status, 400);
+    assert.equal(mapped.body.error.code, 'E_SESSION_NOT_EVENT_TARGET');
+    ok('E_SESSION_NOT_EVENT_TARGET 映射为 HTTP 400，不落 500');
+  }
 
   // ---------- 4.6 并发决定：原子抢占，不能双写事件/记忆 ----------
   const raceInbound = await req('/api/events', {
