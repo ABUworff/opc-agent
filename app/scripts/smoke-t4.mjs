@@ -179,13 +179,21 @@ if (created.ok) {
     .map((t) => ({ ok: t.ok, error: t.error, session_id: t.session_id }));
 }
 
-// 6b) 敏感入参：手机号 tenant 必须在建租户前被拦，不产生 session / 目录
+// bootstrap/bootstrap 是敏感入参拒绝的唯一 trace 归属（正文与元数据都不含原文）
+const bootstrapBucket = () => queryTraces('bootstrap', 'bootstrap', 500)
+  .filter((t) => t.tool === 'session_create');
+const bucketCount = () => bootstrapBucket().length;
+
+// 6b) 敏感入参（managed）：phone tenant 必须在建租户前被拦，trace 元数据也挂 bootstrap/bootstrap
 const PHONE_TENANT = '13800138000';
+const beforePhoneBucket = bucketCount();
 const phoneResult = await invokeTool(sessionTool, { tenant_id: PHONE_TENANT }, { ...opts, sessionId: 'bootstrap' });
 result.sessionCreatePhone = phoneResult.ok ? null : phoneResult.error.code;
 result.phoneTenantSessions = getDb().sqlite
   .prepare('SELECT COUNT(*) AS c FROM sessions WHERE tenant_id = ?').get(PHONE_TENANT).c;
 result.phoneTenantDir = fs.existsSync(path.join(dataDir, 'tenants', PHONE_TENANT));
+result.phoneBucketDelta = bucketCount() - beforePhoneBucket;
+result.phoneTenantTraces = queryTraces('bootstrap', PHONE_TENANT, 50).length;
 
 // 6c) 执行失败：非法 tenant 由真实实现抛出已声明错误码
 // （session_create 的 tenant_id 就是调用上下文租户，必须与 opts.tenantId 一致才走到 run）
@@ -230,6 +238,7 @@ result.legacyFailure = queryTraces('bootstrap', LEGACY_BAD, 50)
 
 // 6f) legacy 直调 phone tenant：必须在 ensureTenant 之前被拦，0 session/0 目录/唯一 ok:false trace
 const LEGACY_PHONE = '13900139000';
+const beforeLegacyPhoneBucket = bucketCount();
 let legacyPhoneThrown = null;
 try {
   await sessionTool.run({ tenant_id: LEGACY_PHONE }, {
@@ -241,18 +250,38 @@ result.legacyPhoneThrown = legacyPhoneThrown;
 result.legacyPhoneSessions = getDb().sqlite
   .prepare('SELECT COUNT(*) AS c FROM sessions WHERE tenant_id = ?').get(LEGACY_PHONE).c;
 result.legacyPhoneDir = fs.existsSync(path.join(dataDir, 'tenants', LEGACY_PHONE));
-result.legacyPhoneTraces = queryTraces('bootstrap', 'bootstrap', 100)
-  .filter((t) => t.tool === 'session_create')
+result.legacyPhoneTraces = bootstrapBucket().slice(beforeLegacyPhoneBucket)
   .map((t) => ({ ok: t.ok, error: t.error, tenant_id: t.tenant_id, input: t.input }));
 
-// 执行前失败挂调用上下文（bootstrap）；成功挂新 session；两者不重复
-result.bootstrapSessionTraces = queryTraces('bootstrap', tenant, 100)
-  .filter((t) => t.tool === 'session_create')
-  .map((t) => ({ ok: t.ok, error: t.error, tenant_id: t.tenant_id, input: t.input }));
-result.sessionCreateLeak = JSON.stringify([
-  ...result.bootstrapSessionTraces,
-  ...(result.sessionCreateOutcome ?? []),
-]).includes(PHONE_TENANT);
+// 6g) managed 且 input.tenant_id === opts.tenantId === 手机号：trace 元数据也必须脱敏
+const MANAGED_PHONE = '13600136000';
+const beforeManagedPhoneBucket = bucketCount();
+const managedPhone = await invokeTool(sessionTool, { tenant_id: MANAGED_PHONE }, {
+  ...opts, sessionId: 'bootstrap', tenantId: MANAGED_PHONE,
+});
+result.managedPhone = managedPhone.ok ? null : managedPhone.error.code;
+result.managedPhoneSessions = getDb().sqlite
+  .prepare('SELECT COUNT(*) AS c FROM sessions WHERE tenant_id = ?').get(MANAGED_PHONE).c;
+result.managedPhoneDir = fs.existsSync(path.join(dataDir, 'tenants', MANAGED_PHONE));
+result.managedPhoneDelta = bucketCount() - beforeManagedPhoneBucket;
+const rawRow = getDb().sqlite.prepare(
+  "SELECT * FROM traces WHERE session_id = 'bootstrap' AND tenant_id = 'bootstrap' AND tool = 'session_create' ORDER BY id DESC LIMIT 1",
+).get();
+result.managedPhoneRow = rawRow ? {
+  session_id: rawRow.session_id, tenant_id: rawRow.tenant_id, tool: rawRow.tool,
+  ok: rawRow.ok, input: rawRow.input, output: rawRow.output, error: rawRow.error,
+} : null;
+result.managedPhoneJsonl = fs.readFileSync(path.join(dataDir, 'traces', 'bootstrap.jsonl'), 'utf8');
+
+// 敏感入参拒绝共 3 条（managed phone / legacy phone / managed tenant=phone），全部 ok:false 且无原文
+result.bootstrapBucket = bootstrapBucket().map((t) => ({
+  ok: t.ok, error: t.error, session_id: t.session_id, tenant_id: t.tenant_id, input: t.input,
+}));
+result.sessionCreateLeak = ['13800138000', '13900139000', '13600136000']
+  .some((phone) => JSON.stringify([
+    ...result.bootstrapBucket,
+    ...(result.sessionCreateOutcome ?? []),
+  ]).includes(phone));
 
 closeDb();
 console.log('__PROBE__' + JSON.stringify(result));
@@ -586,16 +615,20 @@ async function main() {
   assert.equal(probe.sessionCreatePhone, 'E_SENSITIVE_INPUT_BLOCKED');
   assert.equal(probe.phoneTenantSessions, 0, 'phone tenant 不得创建 session');
   assert.equal(probe.phoneTenantDir, false, 'phone tenant 不得创建目录');
-  ok('session_create 敏感入参：phone tenant 在创建前被 E_SENSITIVE_INPUT_BLOCKED 拦截');
+  assert.equal(probe.phoneBucketDelta, 1, 'managed 敏感入参应恰好新增一条 bootstrap trace');
+  assert.equal(probe.phoneTenantTraces, 0, 'phone tenant 不得作为 trace 元数据落库');
+  ok('session_create 敏感入参：phone tenant 在创建前被拦，trace 元数据不落原文');
 
   assert.equal(probe.sessionCreateInvalid, 'E_TENANT_ID_INVALID');
   assert.equal(probe.invalidTenantSessions, 0, '非法 tenant 不得创建 session');
   ok('session_create 执行失败：非法 tenant → E_TENANT_ID_INVALID，且不创建 session');
 
-  assert.equal(probe.bootstrapSessionTraces.length, 1,
-    `敏感入参失败应恰好一条 bootstrap trace，实际 ${probe.bootstrapSessionTraces.length}`);
-  assert.equal(probe.bootstrapSessionTraces[0].ok, false);
-  assert.ok(String(probe.bootstrapSessionTraces[0].error).startsWith('E_SENSITIVE_INPUT_BLOCKED'));
+  assert.equal(probe.bootstrapBucket.length, 3,
+    `敏感入参拒绝应恰好 3 条 bootstrap/bootstrap trace，实际 ${probe.bootstrapBucket.length}`);
+  assert.ok(probe.bootstrapBucket.every((t) => t.ok === false), '敏感入参拒绝不得留 ok:true');
+  assert.ok(probe.bootstrapBucket.every((t) => String(t.error).startsWith('E_SENSITIVE_INPUT_BLOCKED')));
+  assert.ok(probe.bootstrapBucket.every((t) => t.session_id === 'bootstrap' && t.tenant_id === 'bootstrap'),
+    '敏感 trace 的 session_id/tenant_id 必须统一挂 bootstrap');
   assert.equal(probe.bootstrapInvalidTraces.length, 1,
     `执行失败应恰好一条 trace，实际 ${probe.bootstrapInvalidTraces.length}`);
   assert.equal(probe.bootstrapInvalidTraces[0].ok, false);
@@ -634,6 +667,22 @@ async function main() {
     'legacy 敏感入参 trace 不得含 phone 原文');
   ok('session_create legacy 敏感入参：phone tenant 在 ensureTenant 前被拦（0 session/0 目录/唯一 ok:false trace）');
 
+  // managed 且 input.tenant_id === opts.tenantId === 手机号：trace 元数据也必须脱敏（SQLite + JSONL）
+  assert.equal(probe.managedPhone, 'E_SENSITIVE_INPUT_BLOCKED');
+  assert.equal(probe.managedPhoneSessions, 0, 'managed phone tenant 不得创建 session');
+  assert.equal(probe.managedPhoneDir, false, 'managed phone tenant 不得创建目录');
+  assert.equal(probe.managedPhoneDelta, 1, 'managed 敏感入参应恰好一条 ok:false trace');
+  assert.ok(probe.managedPhoneRow, '应存在 managed 敏感入参的 trace 原始行');
+  assert.equal(probe.managedPhoneRow.session_id, 'bootstrap');
+  assert.equal(probe.managedPhoneRow.tenant_id, 'bootstrap',
+    'input.tenant_id 与 opts.tenantId 同为手机号时，trace 元数据必须挂 bootstrap');
+  assert.equal(probe.managedPhoneRow.ok, 0, '敏感入参拒绝不得写 ok:true 原始行');
+  assert.equal(JSON.stringify(probe.managedPhoneRow).includes('13600136000'), false,
+    'SQLite 原始行不得含手机号');
+  assert.equal(probe.managedPhoneJsonl.includes('13600136000'), false,
+    'traces/bootstrap.jsonl 不得含手机号原文');
+  ok('session_create managed 敏感入参：trace 元数据挂 bootstrap/bootstrap，SQLite/JSONL 无手机号');
+
   // ========== 跨租户隔离 ==========
   const otherTenant = TENANT + '-other';
   const cross = await req('/api/tools/invoke', {
@@ -651,7 +700,7 @@ async function main() {
   try { assert.equal(1, 2, 'meta-test 探针'); } catch { probeThrew = true; }
   assert.equal(probeThrew, true, 'meta-test 失败：断言被绕过（探针未抛错）');
   // 同时确认本轮所有 ok() 计数与已打印项一致（无静默跳过）
-  assert.ok(passed >= 48, `meta-test：实际执行项 ${passed} < 预期 48，可能有跳过`);
+  assert.ok(passed >= 49, `meta-test：实际执行项 ${passed} < 预期 49，可能有跳过`);
   ok('meta-test：断言探针有效 + 全部用例真实执行');
 
   console.log(`[T4 smoke] 全部通过（${passed} 项）`);

@@ -135,8 +135,14 @@ export async function invokeTool<I, O>(
     const codes = [...new Set(sensitiveInput.map((f) => f.rule_id))].join(',');
     const fields = [...new Set(sensitiveInput.map((f) => f.field).filter(Boolean))].slice(0, 20).join(',');
     const message = `入参命中敏感信息规则：${codes}${fields ? `；字段：${fields}` : ''}。原值未写入 trace`;
+    // 命中值若就是租户标识（session_create 的 tenant_id 本身是手机号时，opts.tenantId 与它相同），
+    // 只脱敏正文不够：trace 的 session_id/tenant_id 也必须落 bootstrap，避免原文进 SQLite/JSONL。
+    const tenantSensitive = sensitiveInput.some((f) => f.field === 'tenant_id');
+    const blockedMeta: TraceMeta = tenantSensitive
+      ? { ...meta, session_id: 'bootstrap', tenant_id: 'bootstrap' }
+      : meta;
     recordTrace(
-      meta,
+      blockedMeta,
       { blocked: true, rule_ids: codes.split(','), fields },
       null,
       errorText('E_SENSITIVE_INPUT_BLOCKED', message),
