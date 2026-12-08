@@ -83,7 +83,8 @@ function runExecutorProbe() {
   const probeFile = path.join(probeDir, 'exec-probe.mjs');
   const source = `
 const path = await import('node:path');
-const { initDb, closeDb } = await import(${JSON.stringify(toUrl('packages/backend/src/data/db.ts'))});
+const fs = await import('node:fs');
+const { initDb, getDb, closeDb } = await import(${JSON.stringify(toUrl('packages/backend/src/data/db.ts'))});
 const { loadTools, getTool } = await import(${JSON.stringify(toUrl('packages/backend/src/tools/registry.ts'))});
 const { invokeTool, invokeByName } = await import(${JSON.stringify(toUrl('packages/backend/src/tools/invoke.ts'))});
 const { queryTraces } = await import(${JSON.stringify(toUrl('packages/backend/src/trace/tracer.ts'))});
@@ -111,6 +112,12 @@ const result = {};
 
 result.registered = ['read', 'write', 'glob', 'grep', 'pwsh', 'cu', 'session_create', 'trace_write']
   .filter((name) => getTool(name)?.name === name);
+
+// 0) tool_search 正向能力（进程内真实调用，替代原先经 HTTP 的注册检查）
+const search = await invokeByName('tool_search', { keyword: '' }, opts);
+result.toolSearch = search.ok
+  ? search.output.tools.map((t) => ({ name: t.name, shard: t.shard, retryable: t.retryable }))
+  : null;
 
 // 1) 工具缺失
 const missing = await invokeByName('definitely_missing_tool', {}, opts);
@@ -149,25 +156,58 @@ const good = await invokeTool({
 }, {}, opts);
 result.good = good.ok ? good.output.value : null;
 
-// 6) session_create：输出契约 + 写类不重试 + 走统一 invoke 可用 + 不重复 trace
-const sessionTool = getTool('session_create');
-result.sessionCreateSchema = {
-  additionalProperties: sessionTool.outputSchema.additionalProperties,
-  retryable: sessionTool.retryable,
-};
-const created = await invokeTool(sessionTool, { tenant_id: tenant }, { ...opts, sessionId: 'bootstrap' });
-result.sessionCreate = created.ok ? { ...created.output } : null;
+// 本次 probe 的 trace（失败语义断言用）
 const rows = queryTraces(sid, tenant, 500);
 result.traces = rows.map((t) => ({
   tool: t.tool, shard: t.shard, ok: t.ok, error: t.error, input: t.input, output: t.output,
 }));
 result.leak = JSON.stringify(rows).includes('13800138000');
+
+// 6) session_create 真实回归（非合成工具）：输出契约、写类不重试、敏感入参、执行失败、单条 trace
+const sessionTool = getTool('session_create');
+result.sessionCreateSchema = {
+  additionalProperties: sessionTool.outputSchema.additionalProperties,
+  retryable: sessionTool.retryable,
+};
+
+// 6a) 成功：走统一 invoke，trace 唯一且挂到新 session
+const created = await invokeTool(sessionTool, { tenant_id: tenant }, { ...opts, sessionId: 'bootstrap' });
+result.sessionCreate = created.ok ? { ...created.output } : null;
 if (created.ok) {
   result.sessionCreateOutcome = queryTraces(created.output.session_id, tenant, 50)
-    .filter((t) => t.tool === 'session_create').map((t) => ({ ok: t.ok, error: t.error }));
+    .filter((t) => t.tool === 'session_create')
+    .map((t) => ({ ok: t.ok, error: t.error, session_id: t.session_id }));
 }
-result.sessionCreateInvocations = queryTraces('bootstrap', tenant, 50)
-  .filter((t) => t.tool === 'session_create').length;
+
+// 6b) 敏感入参：手机号 tenant 必须在建租户前被拦，不产生 session / 目录
+const PHONE_TENANT = '13800138000';
+const phoneResult = await invokeTool(sessionTool, { tenant_id: PHONE_TENANT }, { ...opts, sessionId: 'bootstrap' });
+result.sessionCreatePhone = phoneResult.ok ? null : phoneResult.error.code;
+result.phoneTenantSessions = getDb().sqlite
+  .prepare('SELECT COUNT(*) AS c FROM sessions WHERE tenant_id = ?').get(PHONE_TENANT).c;
+result.phoneTenantDir = fs.existsSync(path.join(dataDir, 'tenants', PHONE_TENANT));
+
+// 6c) 执行失败：非法 tenant 由真实实现抛出已声明错误码
+// （session_create 的 tenant_id 就是调用上下文租户，必须与 opts.tenantId 一致才走到 run）
+const INVALID_TENANT = 'bad tenant!';
+const invalidResult = await invokeTool(sessionTool, { tenant_id: INVALID_TENANT }, {
+  ...opts, sessionId: 'bootstrap', tenantId: INVALID_TENANT,
+});
+result.sessionCreateInvalid = invalidResult.ok ? null : invalidResult.error.code;
+result.invalidTenantSessions = getDb().sqlite
+  .prepare('SELECT COUNT(*) AS c FROM sessions WHERE tenant_id = ?').get(INVALID_TENANT).c;
+result.bootstrapInvalidTraces = queryTraces('bootstrap', INVALID_TENANT, 50)
+  .filter((t) => t.tool === 'session_create')
+  .map((t) => ({ ok: t.ok, error: t.error }));
+
+// 执行前失败挂调用上下文（bootstrap）；成功挂新 session；两者不重复
+result.bootstrapSessionTraces = queryTraces('bootstrap', tenant, 100)
+  .filter((t) => t.tool === 'session_create')
+  .map((t) => ({ ok: t.ok, error: t.error, input: t.input }));
+result.sessionCreateLeak = JSON.stringify([
+  ...result.bootstrapSessionTraces,
+  ...(result.sessionCreateOutcome ?? []),
+]).includes(PHONE_TENANT);
 
 closeDb();
 console.log('__PROBE__' + JSON.stringify(result));
@@ -188,13 +228,9 @@ console.log('__PROBE__' + JSON.stringify(result));
 async function main() {
   console.log('[T4 smoke] 开始');
 
-  // 工具面：HTTP 只暴露 6 个外部基础工具（M5 收敛），内部工具必须被明确拒绝；
-  // 注册表真值不靠 HTTP 自证，由文末进程内 executor probe 直接读 registry 验证。
+  // 工具注册真值由文末进程内 executor probe 直接读 registry 并真实调用 tool_search 验证；
+  // HTTP 工具面是否收敛由 API 分片负责（M5 的 smoke-t7 覆盖），T4 不做跨分片断言，保证本分支可独立合并。
   const sid = await makeSession();
-  const search = await invoke('tool_search', { keyword: '' }, sid);
-  assert.equal(search.status, 400, JSON.stringify(search.body));
-  assert.equal(search.body.error.code, 'E_TOOL_NOT_EXPOSED');
-  ok('HTTP 工具面：tool_search 不被外部入口暴露 → E_TOOL_NOT_EXPOSED');
 
   // ========== write ==========
   const testFile = path.join(DATA_ROOT, 'tenants', TENANT, 'tools', 'note.md');
@@ -425,6 +461,16 @@ async function main() {
   }
   ok(`注册表真值：${probe.registered.join(' / ')}`);
 
+  // tool_search 正向能力（进程内真实调用）：必须能列出 6 个基础工具，且写类标记正确
+  assert.ok(Array.isArray(probe.toolSearch), 'tool_search 进程内调用应成功');
+  const searched = new Map(probe.toolSearch.map((t) => [t.name, t]));
+  for (const name of ['read', 'write', 'glob', 'grep', 'pwsh', 'cu']) {
+    assert.ok(searched.has(name), `tool_search 应列出 ${name}`);
+    assert.equal(searched.get(name).shard, 'tools');
+  }
+  assert.equal(searched.get('session_create')?.retryable, false, 'session_create 在工具清单里必须是写类');
+  ok('tool_search 正向（进程内）：6 个基础工具 + session_create 写类标记正确');
+
   const probeRows = (tool) => probe.traces.filter((t) => t.tool === tool);
 
   assert.equal(probe.missing, 'E_TOOL_MISSING');
@@ -465,15 +511,39 @@ async function main() {
   assert.equal(goodTraces[0].error, null);
   ok('执行器 trace：成功路径只留一条 ok:true');
 
+  // ---- session_create 真实回归（真实工具，不经 HTTP，覆盖敏感入参/执行失败/唯一 trace）----
   assert.equal(probe.sessionCreateSchema.additionalProperties, false, 'session_create 输出必须 additionalProperties:false');
   assert.equal(probe.sessionCreateSchema.retryable, false, 'session_create 是写类，retryable 必须 false');
-  assert.ok(probe.sessionCreate, 'session_create 经统一 invoke 应成功');
+  assert.ok(probe.sessionCreate, 'session_create 经统一 invoke 应成功（输出通过敏感扫描 + 输出契约）');
   assert.deepEqual(Object.keys(probe.sessionCreate).sort(),
     ['checkpoint', 'created_at', 'session_id', 'status', 'tenant_id', 'updated_at']);
-  assert.equal(probe.sessionCreateInvocations, 0, 'invoke 不得为 session_create 重复写 trace（工具自写）');
-  assert.equal(probe.sessionCreateOutcome.length, 1, '新 session 应恰好一条 session_create trace');
+  assert.equal(probe.sessionCreateOutcome.length, 1, '成功调用只留一条 session_create trace');
   assert.equal(probe.sessionCreateOutcome[0].ok, true);
-  ok('session_create：输出契约收紧 + 写类不重试 + 一次调用一条 trace');
+  assert.equal(probe.sessionCreateOutcome[0].session_id, probe.sessionCreate.session_id,
+    '成功 trace 必须挂到新建的 session_id');
+  ok('session_create：输出契约收紧 + 写类不重试 + 成功 trace 挂新 session（唯一一条）');
+
+  assert.equal(probe.sessionCreatePhone, 'E_SENSITIVE_INPUT_BLOCKED');
+  assert.equal(probe.phoneTenantSessions, 0, 'phone tenant 不得创建 session');
+  assert.equal(probe.phoneTenantDir, false, 'phone tenant 不得创建目录');
+  ok('session_create 敏感入参：phone tenant 在创建前被 E_SENSITIVE_INPUT_BLOCKED 拦截');
+
+  assert.equal(probe.sessionCreateInvalid, 'E_TENANT_ID_INVALID');
+  assert.equal(probe.invalidTenantSessions, 0, '非法 tenant 不得创建 session');
+  ok('session_create 执行失败：非法 tenant → E_TENANT_ID_INVALID，且不创建 session');
+
+  assert.equal(probe.bootstrapSessionTraces.length, 1,
+    `敏感入参失败应恰好一条 bootstrap trace，实际 ${probe.bootstrapSessionTraces.length}`);
+  assert.equal(probe.bootstrapSessionTraces[0].ok, false);
+  assert.ok(String(probe.bootstrapSessionTraces[0].error).startsWith('E_SENSITIVE_INPUT_BLOCKED'));
+  assert.equal(probe.bootstrapInvalidTraces.length, 1,
+    `执行失败应恰好一条 trace，实际 ${probe.bootstrapInvalidTraces.length}`);
+  assert.equal(probe.bootstrapInvalidTraces[0].ok, false);
+  assert.ok(/^E_[A-Z0-9_]+/.test(String(probe.bootstrapInvalidTraces[0].error)),
+    '执行失败 trace 的 error 必须以归类错误码开头');
+  assert.ok(String(probe.bootstrapInvalidTraces[0].error).startsWith('E_TENANT_ID_INVALID'));
+  assert.equal(probe.sessionCreateLeak, false, 'session_create trace 不得含敏感原文');
+  ok('session_create trace 语义：执行前失败挂 bootstrap 且带归类码，成功挂新 session，无重复无原文');
 
   // ========== 跨租户隔离 ==========
   const otherTenant = TENANT + '-other';
@@ -492,7 +562,7 @@ async function main() {
   try { assert.equal(1, 2, 'meta-test 探针'); } catch { probeThrew = true; }
   assert.equal(probeThrew, true, 'meta-test 失败：断言被绕过（探针未抛错）');
   // 同时确认本轮所有 ok() 计数与已打印项一致（无静默跳过）
-  assert.ok(passed >= 40, `meta-test：实际执行项 ${passed} < 预期 40，可能有跳过`);
+  assert.ok(passed >= 44, `meta-test：实际执行项 ${passed} < 预期 44，可能有跳过`);
   ok('meta-test：断言探针有效 + 全部用例真实执行');
 
   console.log(`[T4 smoke] 全部通过（${passed} 项）`);

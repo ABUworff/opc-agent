@@ -3,7 +3,6 @@ import type { ToolDefinition } from '@opc-agent/shared';
 import { createSession } from '../../session/session.js';
 import { ensureTenant } from '../../data/tenant.js';
 import { getDb } from '../../data/db.js';
-import { writeTrace } from '../../trace/tracer.js';
 
 export const tool: ToolDefinition = {
   name: 'session_create',
@@ -34,39 +33,11 @@ export const tool: ToolDefinition = {
   ],
   // 写类工具：建 session 有副作用，重试可能产生重复会话，必须由调用方决定是否重放。
   retryable: false,
+  // trace 由 invoke 统一写（成功挂到新 session_id，执行前失败挂调用上下文），本工具不自行落 trace。
   run: async (input) => {
     const { tenant_id } = input as { tenant_id: string };
     const { dataRoot } = getDb();
-    const start = performance.now();
-    try {
-      ensureTenant(dataRoot, tenant_id);
-      const session = createSession(tenant_id);
-      writeTrace({
-        session_id: session.session_id,
-        tenant_id,
-        shard: 'system',
-        tool: 'session_create',
-        tier: 'system',
-        input,
-        output: { session_id: session.session_id },
-        latency_ms: Math.round(performance.now() - start),
-        ok: true,
-      });
-      return session;
-    } catch (err) {
-      writeTrace({
-        session_id: 'bootstrap',
-        tenant_id,
-        shard: 'system',
-        tool: 'session_create',
-        tier: 'system',
-        input,
-        output: null,
-        error: err instanceof Error ? err.message : String(err),
-        latency_ms: Math.round(performance.now() - start),
-        ok: false,
-      });
-      throw err;
-    }
+    ensureTenant(dataRoot, tenant_id);
+    return createSession(tenant_id);
   },
 };

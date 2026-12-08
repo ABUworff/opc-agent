@@ -74,14 +74,6 @@ const DEFAULT_BACKOFF_MS = 10;
 /** 调用方可直接使用返回正文的只读工具：敏感扫描不阻断结果，trace 层负责脱敏 */
 const CONTENT_RETURNING_TOOLS = new Set(['read', 'grep', 'glob', 'pwsh', 'audit_check']);
 
-/**
- * 自写 trace 的工具：session_create 的 trace 必须挂在它新建的 session_id 上
- * （T1 契约：新 session 自带一条 trace；工具规范 §4 "session 一条线"），
- * 执行器在调用前拿不到该 id，因此这类工具在 run 内成功/失败各写且只写一条，
- * 执行器只保留执行前的拒绝 trace，不重复写执行结果，避免一次调用两条 trace。
- */
-const SELF_TRACED_TOOLS = new Set(['session_create']);
-
 /** 按名字取工具并执行（HTTP/agent 统一走这里） */
 export async function invokeByName<T = unknown>(
   name: string,
@@ -135,8 +127,9 @@ export async function invokeTool<I, O>(
   }
 
   // 敏感入参在任何工具副作用之前拦截；错误只给规则编号/字段，不回显原值。
-  // 读取类工具的路径参数不含正文，write/事件/记忆等正文入口由此统一覆盖。
-  const shouldBlockSensitiveInput = ['write', 'send_message', 'memory_write'].includes(tool.name);
+  // 读取类工具的路径参数不含正文，write/事件/记忆/建会话等正文入口由此统一覆盖。
+  // session_create 也在内：tenant_id 若本身就是手机号，必须在建租户前拒绝。
+  const shouldBlockSensitiveInput = ['write', 'send_message', 'memory_write', 'session_create'].includes(tool.name);
   const sensitiveInput = shouldBlockSensitiveInput ? scanSensitiveValue(input) : [];
   if (sensitiveInput.length) {
     const codes = [...new Set(sensitiveInput.map((f) => f.rule_id))].join(',');
@@ -198,7 +191,7 @@ export async function invokeTool<I, O>(
         if (sensitiveOutput.length) {
           const codes = [...new Set(sensitiveOutput.map((f) => f.rule_id))].join(',');
           return reject(
-            meta, input, 'E_SENSITIVE_OUTPUT_BLOCKED',
+            metaOfOutput(meta, output), input, 'E_SENSITIVE_OUTPUT_BLOCKED',
             `工具输出包含敏感信息，已阻止返回：${codes}`, attempts, started
           );
         }
@@ -208,11 +201,11 @@ export async function invokeTool<I, O>(
       const validateOutput = ajv.compile(tool.outputSchema);
       if (!validateOutput(output)) {
         return reject(
-          meta, input, 'E_OUTPUT_SCHEMA_INVALID',
+          metaOfOutput(meta, output), input, 'E_OUTPUT_SCHEMA_INVALID',
           `输出不符合契约: ${formatErrors(validateOutput.errors)}`, attempts, started
         );
       }
-      recordTrace(meta, input, output, null, true, started, SELF_TRACED_TOOLS.has(tool.name));
+      recordTrace(metaOfOutput(meta, output), input, output, null, true, started);
       return { ok: true, output, attempts };
     } catch (err) {
       lastError = categorize(err, tool, attempts);
@@ -224,7 +217,7 @@ export async function invokeTool<I, O>(
   const error = lastError ?? {
     code: 'E_UNKNOWN', message: '工具失败但未捕获错误', retryable: false, attempts, retried: attempts > 1,
   };
-  recordTrace(meta, input, null, errorText(error.code, error.message), false, started, SELF_TRACED_TOOLS.has(tool.name));
+  recordTrace(meta, input, null, errorText(error.code, error.message), false, started);
   return fail(error);
 }
 
@@ -248,10 +241,8 @@ function recordTrace(
   output: unknown,
   error: string | null,
   ok: boolean,
-  startedAt: number,
-  skip = false
+  startedAt: number
 ): void {
-  if (skip) return;
   try {
     writeTrace({
       ...meta,
@@ -269,6 +260,15 @@ function recordTrace(
 /** trace.error 统一以归类错误码开头，便于按码检索 */
 function errorText(code: string, message: string): string {
   return message.startsWith(code) ? message : `${code}: ${message}`;
+}
+
+/**
+ * 输出里带 session_id 的工具（session_create）把 trace 挂到该 session 上（工具规范 §4：
+ * session 一条线；T1 契约要求新 session 自带 trace）。执行前失败没有输出，仍记在调用上下文。
+ */
+function metaOfOutput(meta: TraceMeta, output: unknown): TraceMeta {
+  const created = (output as { session_id?: unknown } | null)?.session_id;
+  return typeof created === 'string' && created ? { ...meta, session_id: created } : meta;
 }
 
 /** 把原生异常归类为错误码表里的码；未知异常归 E_TOOL_FAILED */
