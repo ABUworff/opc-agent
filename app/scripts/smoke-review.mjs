@@ -14,13 +14,15 @@
  *  6. 跨 session 伪造 dev.artifact_ready：manifest 不属于当前 session/tenant 或路径越界必须失败且零 review
  *  7. audit 重放：runInAgentSession 对已 processed 入站复用出站，不重复审核记录
  *  8. item_key 一致：非连续 task_index 下 review 仍绑定 dispatch 事件的 dev checkpoint
+ *  9. 同批同内容不同路径：按 path+hash+派活唯一绑定，0/多候选 fail-closed，崩溃重放可恢复
+ * 10. >10000 条历史后重放：去重走 listByKind，不受固定窗口截断，review.requested 仍恰好一条
  *
  * 每个场景独立执行；任一断言失败都会在汇总后以非零退出，禁止 skip/xfail。
  *
  * 运行：node scripts/smoke-review.mjs
  */
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -197,6 +199,18 @@ async function runChain(base, tenant = T) {
   return { sid, evs };
 }
 const hashFile = (file) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+
+/** 子进程走 trigger 公共接口（listByKind 不是 HTTP 路由），cwd 必须在 app 根以解析 tsx/workspace。 */
+function runProbe(code, env) {
+  const result = spawnSync(node, ['--import', 'tsx', '--input-type=module', '-e', code], {
+    cwd: appRoot,
+    encoding: 'utf8',
+    timeout: 180_000,
+    env: { ...process.env, ...env },
+  });
+  assert.equal(result.status, 0, `探针失败: ${result.error?.message ?? ''} ${result.stderr || result.stdout}`);
+  return JSON.parse(String(result.stdout).trim().split('\n').at(-1));
+}
 
 /** review 的 item_key 必须与 dev 写入 checkpoint 同源，而不是复核事件自己的 seq。 */
 function assertReviewBoundToDevCheckpoint(review, checkpoints) {
@@ -590,6 +604,79 @@ async function main() {
       await stopBackend(modelCtx.srv);
       await stub.close();
     }
+  });
+
+  // ---------- 10. >10000 条历史后重放：listByKind 穿透固定窗口 ----------
+  await scenario('>10000 条历史后重放：review.requested 仍恰好一条（listByKind 不受固定窗口截断）', async () => {
+    const FILLER = 10050;
+    const sid = await createSession(ctx.base);
+    const probeEnv = { M9_DATA_ROOT: ctx.dataDir, M9_SESSION: sid, M9_TENANT: T };
+
+    // 用真实队列入队堆历史（不手写 events 行）；auto_process=false，模拟长会话里待提交的历史。
+    runProbe(String.raw`
+import { initDb } from './packages/backend/src/data/db.ts';
+import { eventQueue } from './packages/backend/src/trigger/queue.ts';
+initDb(process.env.M9_DATA_ROOT);
+const session = process.env.M9_SESSION;
+const tenant = process.env.M9_TENANT;
+for (let i = 0; i < Number(process.env.M9_FILLER); i++) {
+  await eventQueue.enqueue({ tenant_id: tenant, session_id: session, kind: 'health.ping', actor: 'system', payload: { i } }, session, false);
+}
+console.log(JSON.stringify({ filled: eventQueue.listByKind(session, tenant, 'health.ping').length }));
+`, { ...probeEnv, M9_FILLER: String(FILLER) });
+
+    // 在 10050 条历史之后跑真实五环：review.requested 落在 seq>10000 的尾部
+    const inbound = await req(ctx.base, '/api/events', {
+      method: 'POST',
+      body: JSON.stringify({
+        tenant_id: T, session_id: sid, kind: 'lead.inbound', actor: 'customer',
+        payload: { name: '长历史复核演习', channel: '公众号', intent: '验证长历史重放去重', source: 'inbound' },
+      }),
+    });
+    assert.equal(inbound.status, 201, JSON.stringify(inbound.body));
+    const leadSeq = inbound.body.seq;
+    assert.ok(leadSeq > 10000, `链路起点 seq 应超过 10000，实际 ${leadSeq}`);
+    const devSeq = leadSeq + 3;
+    const reviewSeq = leadSeq + 4;
+
+    const probeCode = String.raw`
+import { initDb } from './packages/backend/src/data/db.ts';
+import { eventQueue } from './packages/backend/src/trigger/queue.ts';
+initDb(process.env.M9_DATA_ROOT);
+const session = process.env.M9_SESSION;
+const tenant = process.env.M9_TENANT;
+const reviews = eventQueue.listByKind(session, tenant, 'review.requested');
+const windowed = eventQueue.list(session, tenant, 10000);
+console.log(JSON.stringify({
+  reviews: reviews.map((e) => e.seq),
+  reviewDispatch: reviews.map((e) => e.payload?.dispatch_seq ?? null),
+  windowedCount: windowed.length,
+  windowedHasReview: windowed.some((e) => reviews.some((r) => r.seq === e.seq)),
+  devStatuses: eventQueue.listByKind(session, tenant, 'dev.artifact_ready').map((e) => e.status),
+}));
+`;
+    const before = runProbe(probeCode, probeEnv);
+    assert.deepEqual(before.reviews, [reviewSeq], `长历史链路应只产生一条 review.requested：${JSON.stringify(before)}`);
+    assert.deepEqual(before.reviewDispatch, [devSeq]);
+    assert.deepEqual(before.devStatuses, ['processed']);
+    assert.equal(before.windowedCount, 10000, 'list 的固定窗口语义保持不变');
+    assert.equal(before.windowedHasReview, false, '固定 10000 窗口确实看不到尾部 review.requested（旧实现会造成重复投递）');
+
+    // 崩溃重放：历史标为已处理（长会话正常状态），只把 dev.artifact_ready 回到 pending
+    await crashThenRestart(ctx, (db) => {
+      db.prepare("UPDATE events SET status='processed' WHERE session_id=? AND tenant_id=? AND type='health.ping'").run(sid, T);
+      db.prepare("UPDATE events SET status='pending' WHERE session_id=? AND tenant_id=? AND seq=?").run(sid, T, devSeq);
+    });
+    const resumed = await resume(ctx.base, sid);
+    assert.equal(resumed.status, 200, JSON.stringify(resumed.body));
+    assert.equal(resumed.body.resumed_events, 1, '只应重放被中断的 dev.artifact_ready，不重跑历史');
+
+    const after = runProbe(probeCode, probeEnv);
+    assert.deepEqual(after.reviews, [reviewSeq], `长历史重放后 review.requested 必须仍恰好一条，实际 ${JSON.stringify(after.reviews)}`);
+    assert.deepEqual(after.reviewDispatch, [devSeq]);
+    assert.deepEqual(after.devStatuses, ['processed']);
+    assert.equal(after.windowedHasReview, false);
+    assert.equal((await reviews(ctx.base, sid)).reviews.length, 1, '复核记录也不得因重放新增版本');
   });
 
   await stopBackend(ctx.srv);

@@ -288,10 +288,9 @@ function samePath(a: string, b: string): boolean {
   return process.platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right;
 }
 
-/** review.requested 按派活 seq 去重：崩溃重放不得重复投递。 */
+/** review.requested 按派活 seq 去重：崩溃重放不得重复投递。用事件所有者提供的类型查询，不受固定条数窗口影响。 */
 function hasReviewRequested(sessionId: string, tenantId: string, dispatchSeq: number): boolean {
-  return eventQueue.list(sessionId, tenantId, 10_000).some((event) => {
-    if (event.kind !== 'review.requested') return false;
+  return eventQueue.listByKind(sessionId, tenantId, 'review.requested').some((event) => {
     const payload = event.payload as { dispatch_seq?: unknown };
     return Number(payload?.dispatch_seq) === dispatchSeq;
   });
