@@ -809,6 +809,25 @@ ul{padding-left:16px}
   function pushMsg(convId, m) { MSGS[convId].push(m); }
 
   function currentTheme() { return document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark'; }
+  function motionReduced() {
+    return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion:reduce)').matches);
+  }
+  /* 隐藏文档（最小化/后台窗口）里 View Transition 会以 InvalidStateError 中断；
+     此时直接更新，并吞掉 ready/finished 的 rejection，避免控制台出现未处理异常。
+     返回 true 表示已交给 View Transition，调用方不要再自己跑 run()。 */
+  function viewTransition(run) {
+    if (!document.startViewTransition || motionReduced() || document.hidden) return false;
+    try {
+      var t = document.startViewTransition(run);
+      if (t) {
+        if (t.ready && t.ready.catch) t.ready.catch(function () {});
+        if (t.finished && t.finished.catch) t.finished.catch(function () {});
+      }
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
   function applyTheme(next) {
     var root = document.documentElement;
     var run = function () {
@@ -816,9 +835,8 @@ ul{padding-left:16px}
       try { localStorage.setItem('owner-demo-theme', next); } catch (e) {}
       render();
     };
-    var reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion:reduce)').matches;
-    if (reduce) { run(); return; }
-    if (document.startViewTransition) { document.startViewTransition(run); return; }
+    if (viewTransition(run)) return;
+    if (motionReduced()) { run(); return; }
     root.classList.add('theme-anim');
     run();
     setTimeout(function () { root.classList.remove('theme-anim'); }, 460);
@@ -1596,8 +1614,7 @@ ul{padding-left:16px}
       state.themeFlash = false;
       state.mobile = target === 'office' ? 'office' : (target === 'chat' ? 'list' : 'main');
       var run = function () { render(); if (target === 'board') scrollSection(); };
-      var reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion:reduce)').matches;
-      if (document.startViewTransition && !reduce) { document.startViewTransition(run); } else { run(); }
+      if (!viewTransition(run)) run();
     } else if (act === 'desk') {
       var dk = desk(id);
       if (dk && dk.conv) {
@@ -1643,7 +1660,7 @@ ul{padding-left:16px}
       setTimeout(function () {
         if (!state.themeFlash) return;
         var off = function () { state.themeFlash = false; render(); };
-        if (document.startViewTransition) { document.startViewTransition(off); } else { off(); }
+        if (!viewTransition(off)) off();
       }, 1400);
     } else if (act === 'theme-set') {
       if (currentTheme() !== id) applyTheme(id);
@@ -1871,6 +1888,8 @@ ul{padding-left:16px}
   var actionEl = document.getElementById('opc-action');
   var listEl = document.getElementById('opc-reviews');
   var refreshSeq = 0;
+  var listSignature = '';
+  var listErrorShown = false;
   var sid = '';
   var tenant = 'local';
   try { sid = localStorage.getItem('opc-live-session') || ''; tenant = localStorage.getItem('opc-live-tenant') || 'local'; } catch (e) {}
@@ -1881,12 +1900,62 @@ ul{padding-left:16px}
   function errorText(e) { return e && e.message ? e.message : String(e); }
   function updateSid() { sidEl.textContent = sid || '未建立 session'; sidEl.title = sid; }
   function action(text, isError) { actionEl.textContent = text; actionEl.className = isError ? 'opc-error' : 'opc-muted'; }
+  /* 正在填写的打回理由与焦点：重建列表前后原样搬运，定时刷新不能清掉用户输入 */
+  function captureDrafts() {
+    var drafts = {};
+    document.querySelectorAll('#opc-reviews textarea[id^="reason-"]').forEach(function (ta) { drafts[ta.id] = ta.value; });
+    var active = document.activeElement;
+    var focus = null;
+    if (active && active.id && active.id.indexOf('reason-') === 0 && panel.contains(active)) {
+      focus = { id: active.id, start: active.selectionStart, end: active.selectionEnd };
+    }
+    var body = panel.querySelector('.opc-live__body');
+    return { drafts: drafts, focus: focus, scrollTop: body ? body.scrollTop : 0 };
+  }
+  function restoreDrafts(snap) {
+    Object.keys(snap.drafts).forEach(function (id) {
+      var ta = document.getElementById(id);
+      if (ta) ta.value = snap.drafts[id];
+    });
+    if (snap.focus) {
+      var f = document.getElementById(snap.focus.id);
+      if (f) {
+        f.focus();
+        try { f.setSelectionRange(snap.focus.start, snap.focus.end); } catch (e) {}
+      }
+    }
+    var body = panel.querySelector('.opc-live__body');
+    if (body && snap.scrollTop) body.scrollTop = snap.scrollTop;
+  }
+  function reviewSignature(reviews) {
+    return JSON.stringify(reviews.map(function (r) { return [r.item_key, r.status, r.reviewer_reason || '', r.review_path]; }));
+  }
+  /* 审核摘要只放审核结论；列表读取失败属于操作反馈，不在这里冒充结论 */
+  function summaryHTML(records) {
+    var conclusion = records && records.length ? records[records.length - 1].conclusion : null;
+    if (!conclusion) return '<span class="opc-muted">尚未产生审核结论；可点击“中断恢复”继续未完成事件。</span>';
+    var names = { hard_rules: '硬规则', experience_rules: '经验规则', history_samples: '历史样例', model: '模型结论' };
+    var layers = (conclusion.layers || []).map(function (l) {
+      return '<span class="opc-layer"><span>' + esc(names[l.layer] || l.layer) + '</span><span class="opc-dot opc-dot--' + esc(l.status) + '">' + esc(l.status) + '</span></span>';
+    }).join('');
+    var degradations = (conclusion.degradations || []).map(function (d) { return '<div class="opc-degrade">降级：' + esc(d) + '</div>'; }).join('');
+    return '<div>审核：<b>' + esc(conclusion.verdict) + '</b> · ' + esc(conclusion.summary) + '</div>' +
+      (layers ? '<div class="opc-layers">' + layers + '</div>' : '') + degradations;
+  }
   function fitPanel() {
     if (panel.classList.contains('min')) { panel.style.maxHeight = ''; return; }
     var dock = document.querySelector('.chat__dock');
     var bottomLimit = dock ? dock.getBoundingClientRect().top : window.innerHeight - 24;
     var available = Math.min(window.innerHeight - 96, bottomLimit - 76 - 12);
     panel.style.maxHeight = Math.max(180, Math.floor(available)) + 'px';
+  }
+  /* 视图切换（消息 / 看板 / 设置 / 办公室）会改变底部停靠区高度，面板上限要跟着重算 */
+  function watchViewChanges() {
+    var app = document.getElementById('app');
+    if (!app || typeof MutationObserver === 'undefined') return;
+    new MutationObserver(function () { fitPanel(); }).observe(app, {
+      attributes: true, attributeFilter: ['data-view', 'data-detail', 'data-mobile'],
+    });
   }
   async function health() {
     if (!window.opc) { paint('后端：桥接未就绪（请用 Electron 启动）', 'var(--amber)'); return; }
@@ -1897,38 +1966,62 @@ ul{padding-left:16px}
     if (!window.opc || !sid) return;
     var requestId = ++refreshSeq;
     var requestSid = sid;
-    try {
-      var data = await window.opc.reviews(requestSid, tenant);
-      var audit = await window.opc.audit(requestSid, tenant);
-      if (requestId !== refreshSeq || requestSid !== sid) return;
-      var conclusion = audit.records && audit.records.length ? audit.records[audit.records.length - 1].conclusion : null;
-      if (conclusion) {
-        var layers = conclusion.layers.map(function (l) {
-          var names = { hard_rules: '硬规则', experience_rules: '经验规则', history_samples: '历史样例', model: '模型结论' };
-          return '<span class="opc-layer"><span>' + names[l.layer] + '</span><span class="opc-dot opc-dot--' + esc(l.status) + '">' + esc(l.status) + '</span></span>';
-        }).join('');
-        var degradations = (conclusion.degradations || []).map(function (d) { return '<div class="opc-degrade">降级：' + esc(d) + '</div>'; }).join('');
-        summaryEl.innerHTML = '<div>审核：<b>' + esc(conclusion.verdict) + '</b> · ' + esc(conclusion.summary) + '</div><div class="opc-layers">' + layers + '</div>' + degradations;
-      } else summaryEl.textContent = '尚未产生审核结论；可点击“中断恢复”继续未完成事件。';
-      listEl.innerHTML = '';
-      (data.reviews || []).forEach(function (r) {
-        var card = document.createElement('div'); card.className = 'opc-card';
+    var reviews = null;
+    var reviewsError = null;
+    try { var data = await window.opc.reviews(requestSid, tenant); reviews = data.reviews || []; }
+    catch (e) { reviewsError = e; }
+    var auditRecords = null;
+    var auditError = null;
+    try { var audit = await window.opc.audit(requestSid, tenant); auditRecords = audit.records || []; }
+    catch (e) { auditError = e; }
+    if (requestId !== refreshSeq || requestSid !== sid) return;
+
+    if (auditError) summaryEl.innerHTML = '<span class="opc-error">审核结论读取失败：' + esc(errorText(auditError)) + '</span>';
+    else summaryEl.innerHTML = summaryHTML(auditRecords);
+
+    if (reviewsError) {
+      // 审核与复核列表互不连坐：列表读取失败时不清空已有列表，错误只进操作反馈区
+      listErrorShown = true;
+      action('复核列表读取失败：' + errorText(reviewsError), true);
+    } else {
+      if (listErrorShown) { listErrorShown = false; action('', false); }
+      renderReviews(reviews);
+    }
+    fitPanel();
+  }
+  function renderReviews(reviews) {
+    var sig = reviewSignature(reviews);
+    // 内容没变就不重建，正在输入的理由和焦点不会因为一次轮询被打断
+    if (sig === listSignature) return;
+    var snap = captureDrafts();
+    listSignature = sig;
+    listEl.innerHTML = '';
+    if (!reviews.length) {
+      listEl.innerHTML = '<div class="opc-muted">暂无待复核产物。</div>';
+    } else {
+      reviews.forEach(function (r) {
+        var card = document.createElement('div'); card.className = 'opc-card'; card.setAttribute('data-item-key', r.item_key);
         card.innerHTML = '<div style="display:flex;align-items:center;gap:7px"><span class="opc-card__title">' + esc(r.item_key) + '</span><span class="opc-spacer" style="flex:1"></span><span class="opc-badge opc-badge--' + esc(r.status) + '">' + esc(r.status) + '</span></div>' +
           '<div class="opc-path">' + esc(r.review_path) + '</div>' +
           (r.reviewer_reason ? '<div class="opc-muted">理由：' + esc(r.reviewer_reason) + '</div>' : '') +
           (r.status === 'pending' ? '<textarea class="opc-input" id="reason-' + esc(r.item_key) + '" placeholder="打回时填写具体理由；批准可留空。不要填写联系方式、密码等敏感信息。"></textarea><div class="opc-live__row"><button class="opc-btn opc-btn--ok" data-act="approved">批准（仅标记）</button><button class="opc-btn" data-act="rejected">打回并写理由</button><button class="opc-btn" data-act="open">打开复核文件</button><button class="opc-btn" data-act="reveal">所在目录</button></div>' : '<div class="opc-live__row"><button class="opc-btn" data-act="open">打开复核文件</button><button class="opc-btn" data-act="reveal">所在目录</button></div>');
-        card.querySelector('[data-act="open"]').onclick = async function () { var x = await window.opc.openPath(r.review_path); if (!x.ok) summaryEl.textContent = '打开失败：' + x.error; };
-        card.querySelector('[data-act="reveal"]').onclick = async function () { var x = await window.opc.revealPath(r.review_path); if (!x.ok) summaryEl.textContent = '定位失败：' + x.error; };
+        // 打开/定位的反馈独立于审核摘要：一次文件打开失败不能把审核结论覆盖掉
+        card.querySelector('[data-act="open"]').onclick = async function () {
+          var x = await window.opc.openPath(r.review_path);
+          action(x.ok ? '已打开复核文件：' + r.review_path : '打开失败：' + x.error, !x.ok);
+        };
+        card.querySelector('[data-act="reveal"]').onclick = async function () {
+          var x = await window.opc.revealPath(r.review_path);
+          action(x.ok ? '已定位复核文件：' + r.review_path : '定位失败：' + x.error, !x.ok);
+        };
         if (r.status === 'pending') {
           card.querySelector('[data-act="approved"]').onclick = function () { decide(r, 'approved'); };
           card.querySelector('[data-act="rejected"]').onclick = function () { decide(r, 'rejected'); };
         }
         listEl.appendChild(card);
       });
-      if (!(data.reviews || []).length) listEl.innerHTML = '<div class="opc-muted">暂无待复核产物。</div>';
-    } catch (e) {
-      if (requestId === refreshSeq) summaryEl.innerHTML = '<span class="opc-error">' + esc(errorText(e)) + '</span>';
     }
+    restoreDrafts(snap);
   }
   async function decide(r, decision) {
     var reasonEl = document.getElementById('reason-' + r.item_key);
@@ -1966,14 +2059,15 @@ ul{padding-left:16px}
     catch (e) { action(errorText(e), true); }
     finally { setBusy(false); }
   };
-  document.getElementById('opc-refresh').onclick = function (e) { e.stopPropagation(); refresh(); };
+  // 手动刷新：连接状态和数据一起刷新，避免面板显示“已连接”但后端其实已经挂掉
+  document.getElementById('opc-refresh').onclick = function (e) { e.stopPropagation(); health(); refresh(); };
   function togglePanel() { panel.classList.toggle('min'); fitPanel(); }
   document.getElementById('opc-toggle').onclick = function (e) { e.stopPropagation(); togglePanel(); };
   document.getElementById('opc-live-head').onclick = togglePanel;
   // 真实工作区使用独立动作名，阻断旧 demo 的委托点击（尤其 data-act=open 的假“已打开平台”）。
   panel.addEventListener('click', function (e) { e.stopPropagation(); });
   window.addEventListener('resize', fitPanel);
-  updateSid(); health(); fitPanel();
+  updateSid(); health(); fitPanel(); watchViewChanges();
   if (!sid && window.opc && window.opc.latestSession) {
     window.opc.latestSession(tenant).then(function (out) {
       if (!sid && out.sessions && out.sessions.length) {
