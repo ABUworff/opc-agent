@@ -5,7 +5,7 @@
  * 分片约束：编排器只做事件路由与产物串联，不含任何部门业务逻辑。
  * 每个 handler 只处理自己的事件类型，靠队列事件流转接力。
  */
-import type { DomainEvent, EventKind } from '@opc-agent/shared';
+import type { DomainEvent, EventKind, ArtifactManifest } from '@opc-agent/shared';
 import { eventQueue } from '../trigger/queue.js';
 import { dispatchToAgent, AGENT_BY_KIND, getLastArtifacts } from './runtime.js';
 import { writeTrace } from '../trace/tracer.js';
@@ -26,16 +26,18 @@ export async function departmentProcessor(event: DomainEvent): Promise<Record<st
     if (event.kind === 'dev.artifact_ready') {
       // T7：artifact_ready 已由队列持久化后再投递复核，保证事件顺序为
       // secretary.dispatched → dev.artifact_ready → review.requested。
-      const manifest = event.payload.manifest as {
-        files?: Array<{ path: string; type: string; bytes: number }>;
-      } | undefined;
-      if (manifest?.files?.length) {
-        const { createReviewPackage } = await import('./review.js');
-        const { latestAuditRecord } = await import('./audit/approval-store.js');
-        const auditRecord = await latestAuditRecord(event.tenant_id, event.session_id);
-        const auditHash = auditRecord?.approval?.conclusion_hash ?? 'see-audit-records';
-        await createReviewPackage(event, manifest.files, auditHash);
+      const manifest = event.payload.manifest as Partial<ArtifactManifest> | undefined;
+      // 复核包只能绑定本 session 的正式产物；manifest 缺失/空清单一律 fail-closed，
+      // 不能静默跳过（否则伪造事件会被当成“无复核需求”混过去）。
+      if (!manifest || typeof manifest !== 'object' || !Array.isArray(manifest.files) || manifest.files.length === 0) {
+        throw new Error('E_REVIEW_MANIFEST_INVALID: dev.artifact_ready 缺少可复核的 manifest.files');
       }
+      const { createReviewPackage } = await import('./review.js');
+      const { latestAuditRecord } = await import('./audit/approval-store.js');
+      const auditRecord = await latestAuditRecord(event.tenant_id, event.session_id);
+      const auditHash = auditRecord?.approval?.conclusion_hash ?? 'see-audit-records';
+      const reviews = await createReviewPackage(event, manifest as ArtifactManifest, auditHash);
+      return { reviewed: true, review_count: reviews.length };
     }
     return { skipped: true, reason: 'no_handler_for_kind', kind: event.kind };
   }
