@@ -1,6 +1,10 @@
 /**
- * 一条命令启动双进程：后端（tsx dev）+ 前端（electron-vite dev）
+ * 一条命令启动双进程：后端（tsx dev）+ 前端（build-frontend.mjs 构建后启动 Electron）
  * 任一进程退出则一起收摊，避免僵尸进程。
+ *
+ * 前端不走 dev server：现行方案是 esbuild 产出静态 .vite，Electron 用 loadFile 打开。
+ * 因此这里不注入任何 renderer 地址，只传后端地址；曾注入的 OPC_RENDERER_URL
+ * 指向一个从未监听的 5273，会让 main 去 loadURL 一个死地址导致白屏。
  */
 import { spawn } from 'node:child_process';
 import path from 'node:path';
@@ -21,7 +25,8 @@ function launch(name, cmd, args, cwd, extraEnv = {}) {
   const child = spawn(cmd, args, {
     cwd,
     stdio: 'inherit',
-    shell: process.platform === 'win32',
+    // 不经过 shell：两端都是 node 可执行文件，而本机 node 路径含空格（local node install），
+    // shell 拼接命令会让路径被空格截断。
     env,
   });
   child.on('exit', (code) => {
@@ -59,9 +64,10 @@ const poll = setInterval(async () => {
     const res = await fetch(backendUrl);
     if (res.ok) {
       clearInterval(poll);
-      console.log('[dev] 后端就绪，启动前端 Electron ...');
-      launch('frontend', 'npm', ['run', 'dev', '-w', '@opc-agent/frontend'], APP_ROOT, {
-        OPC_RENDERER_URL: `http://127.0.0.1:${process.env.OPC_RENDERER_PORT ?? 5273}`,
+      console.log('[dev] 后端就绪，构建并启动前端 Electron ...');
+      // 直接用 node 跑构建脚本：不依赖 npm shim，也不经过一层 npm run。
+      // build-frontend.mjs --launch 会先产出静态 .vite，再启动 Electron（loadFile）。
+      launch('frontend', process.execPath, ['scripts/build-frontend.mjs', '--launch'], APP_ROOT, {
         OPC_BACKEND_URL: `http://127.0.0.1:${PORT}`,
       });
     }

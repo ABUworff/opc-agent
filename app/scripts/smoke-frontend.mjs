@@ -1,0 +1,600 @@
+/**
+ * 前端真实启动验收（真实 Electron + CDP，不是源码文本断言）。
+ *
+ * 覆盖：
+ *  1. 静态 build 后 Electron loadFile 启动（页面 URL 必须是 file://，不是 dev server），
+ *     preload 桥接与后端 health 真正连通，demo UI 正常渲染。
+ *  2. 15 秒定时刷新重建列表时，正在填写的打回理由与焦点不丢。
+ *  3. 复核列表、打回动作反馈可用；反馈不写进审核摘要。
+ *  4. 打开/定位失败反馈独立于审核摘要。
+ *  5. audit 失败不隐藏 reviews；reviews 失败不清空已有列表。
+ *  6. 刷新按钮同时刷新 health（面板连接状态跟随后端真实状态）。
+ *  7. preload 对非 JSON 响应与超时给出可理解反馈。
+ *  8. 切换视图后面板高度重算。
+ *  9. dev.mjs 冷启动：后端就绪后构建并拉起 Electron，且不再向任何 renderer 端口注入地址。
+ *
+ * 隔离要求：独立 dataRoot、后端端口、CDP 端口与 Electron profile；不写主检出 app/data。
+ * 故障注入用本地代理制造真实 HTTP 故障（500 / 非 JSON / 慢响应 / 越界路径），
+ * 不修改也不 stub renderer 侧的 window.opc。
+ */
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const appRoot = path.resolve(here, '..');
+const frontendRoot = path.join(appRoot, 'packages/frontend');
+const node = process.execPath;
+const electronExe = path.join(appRoot, 'node_modules/electron/dist/electron.exe');
+const REQUEST_TIMEOUT_MS = 3000;
+
+let passed = 0;
+function ok(label) { passed++; console.log(`  ✓ ${label}`); }
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const { port } = srv.address();
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+function readReqBody(req) {
+  return new Promise((resolve) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+  });
+}
+
+async function req(base, pathname, init) {
+  const res = await fetch(`${base}${pathname}`, {
+    ...init,
+    headers: { 'content-type': 'application/json', ...(init?.headers ?? {}) },
+    signal: AbortSignal.timeout(30_000),
+  });
+  const text = await res.text();
+  let body;
+  try { body = JSON.parse(text); } catch { body = text; }
+  return { status: res.status, body, text };
+}
+
+async function waitFor(label, fn, timeout = 15_000, interval = 200) {
+  const started = Date.now();
+  let last;
+  while (Date.now() - started < timeout) {
+    try {
+      last = await fn();
+      if (last) return last;
+    } catch (err) { last = err; }
+    await sleep(interval);
+  }
+  throw new Error(`等待超时：${label}（最后一次：${last instanceof Error ? last.message : JSON.stringify(last)}）`);
+}
+
+async function waitHealth(base, child, logRef, timeoutMs = 60_000) {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    if (child.exitCode !== null) throw new Error(`后端提前退出：\n${logRef.text.slice(-4000)}`);
+    try {
+      const r = await fetch(`${base}/api/health`, { signal: AbortSignal.timeout(1000) });
+      if (r.status === 200) return;
+    } catch { /* 继续等 */ }
+    await sleep(300);
+  }
+  throw new Error(`等待后端健康检查超时：\n${logRef.text.slice(-4000)}`);
+}
+
+/** 隔离后端：独立 dataRoot / 端口，不碰主检出 app/data。 */
+async function startBackend({ dataDir, port }) {
+  const logRef = { text: '' };
+  const child = spawn(node, ['--import', 'tsx', path.join(appRoot, 'packages/backend/src/index.ts')], {
+    cwd: appRoot,
+    env: {
+      ...process.env,
+      OPC_PORT: String(port),
+      OPC_HOST: '127.0.0.1',
+      OPC_DATA_DIR: dataDir,
+      OPC_CU_BINARY: path.join(dataDir, 'no-cu-here'),
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  const consume = (chunk) => { logRef.text = (logRef.text + chunk.toString()).slice(-60_000); };
+  child.stdout.on('data', consume);
+  child.stderr.on('data', consume);
+  const base = `http://127.0.0.1:${port}`;
+  await waitHealth(base, child, logRef);
+  return {
+    base, child, logRef,
+    stop: () => new Promise((resolve) => {
+      if (child.exitCode !== null) return resolve();
+      child.once('exit', () => resolve());
+      if (process.platform === 'win32') spawn('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
+      else child.kill('SIGTERM');
+      setTimeout(resolve, 8000);
+    }),
+  };
+}
+
+/** 故障代理：所有请求真实转发到后端，按 mode 制造真实 HTTP 故障。 */
+async function startFaultProxy(upstream) {
+  const state = { mode: 'ok', slowMs: 5000, hits: 0 };
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (url.pathname === '/__ctl') {
+      const body = JSON.parse((await readReqBody(req)) || '{}');
+      if (body.mode) state.mode = body.mode;
+      if (body.slowMs) state.slowMs = body.slowMs;
+      state.hits = 0;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, mode: state.mode }));
+      return;
+    }
+    state.hits++;
+    const raw = await readReqBody(req);
+    const mode = state.mode;
+    const send = (status, contentType, text) => {
+      res.writeHead(status, { 'content-type': contentType, 'cache-control': 'no-store' });
+      res.end(text);
+    };
+    if (mode === 'audit500' && url.pathname === '/api/audit') {
+      send(500, 'application/json', JSON.stringify({ error: { code: 'E_TEST_AUDIT_DOWN', message: '审核存储不可用' } }));
+      return;
+    }
+    if (mode === 'health500' && url.pathname === '/api/health') {
+      send(503, 'application/json', JSON.stringify({ error: { code: 'E_TEST_HEALTH_DOWN', message: 'health 探针失败' } }));
+      return;
+    }
+    if (mode === 'reviewsHtml' && url.pathname === '/api/reviews') {
+      send(200, 'text/html; charset=utf-8', '<html><body>gateway ok</body></html>');
+      return;
+    }
+    if (mode === 'slowAudit' && url.pathname === '/api/audit') await sleep(state.slowMs);
+    try {
+      const upstreamRes = await fetch(`${upstream}${url.pathname}${url.search}`, {
+        method: req.method,
+        headers: { 'content-type': req.headers['content-type'] || 'application/json' },
+        body: req.method === 'GET' || req.method === 'HEAD' ? undefined : raw,
+        signal: AbortSignal.timeout(20_000),
+      });
+      let text = await upstreamRes.text();
+      const contentType = upstreamRes.headers.get('content-type') || 'application/json';
+      if (mode === 'fakePath' && url.pathname === '/api/reviews' && upstreamRes.ok) {
+        const parsed = JSON.parse(text);
+        parsed.reviews = (parsed.reviews || []).map((r) => ({ ...r, review_path: 'C:\\Windows\\win.ini' }));
+        text = JSON.stringify(parsed);
+      }
+      send(upstreamRes.status, contentType, text);
+    } catch (err) {
+      send(502, 'text/plain; charset=utf-8', `proxy error: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  });
+  const port = await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => resolve(server.address().port));
+  });
+  return {
+    base: `http://127.0.0.1:${port}`,
+    async setMode(mode) { await req(`http://127.0.0.1:${port}`, '/__ctl', { method: 'POST', body: JSON.stringify({ mode }) }); },
+    hits: () => state.hits,
+    close: () => new Promise((resolve) => server.close(resolve)),
+  };
+}
+
+/** 最小 CDP 客户端：Node 22+ 自带 WebSocket。 */
+class CdpClient {
+  constructor(ws) {
+    this.ws = ws;
+    this.seq = 0;
+    this.pending = new Map();
+    this.events = [];
+    this.done = false;
+    ws.onmessage = (ev) => {
+      const msg = JSON.parse(ev.data);
+      if (msg.id && this.pending.has(msg.id)) {
+        const entry = this.pending.get(msg.id);
+        this.pending.delete(msg.id);
+        if (msg.error) entry.reject(new Error(`${msg.error.message}${msg.error.data ? `: ${msg.error.data}` : ''}`));
+        else entry.resolve(msg.result);
+        return;
+      }
+      if (msg.method) this.events.push(msg);
+    };
+    ws.onclose = () => { this.done = true; };
+  }
+
+  static async connect(wsUrl) {
+    const ws = new WebSocket(wsUrl);
+    await new Promise((resolve, reject) => {
+      ws.onopen = resolve;
+      ws.onerror = () => reject(new Error(`CDP WebSocket 连接失败：${wsUrl}`));
+    });
+    const client = new CdpClient(ws);
+    await client.send('Runtime.enable');
+    await client.send('Page.enable');
+    return client;
+  }
+
+  send(method, params = {}) {
+    if (this.done) return Promise.reject(new Error('CDP 已断开'));
+    const id = ++this.seq;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      this.ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+
+  async eval(expression) {
+    const result = await this.send('Runtime.evaluate', {
+      expression, awaitPromise: true, returnByValue: true, userGesture: true,
+    });
+    if (result.exceptionDetails) {
+      const desc = result.exceptionDetails.exception?.description || result.exceptionDetails.text;
+      throw new Error(`页面脚本异常：${desc}`);
+    }
+    return result.result.value;
+  }
+
+  consoleErrors() {
+    const out = [];
+    for (const ev of this.events) {
+      if (ev.method === 'Runtime.exceptionThrown') {
+        out.push(ev.params.exceptionDetails?.exception?.description || ev.params.exceptionDetails?.text || 'exception');
+      } else if (ev.method === 'Runtime.consoleAPICalled' && ev.params.type === 'error') {
+        out.push((ev.params.args || []).map((a) => a.value ?? a.description ?? '').join(' '));
+      }
+    }
+    return out;
+  }
+
+  close() { this.ws.close(); }
+}
+
+async function findPageTarget(cdpPort, timeout = 40_000) {
+  const started = Date.now();
+  while (Date.now() - started < timeout) {
+    try {
+      const res = await fetch(`http://127.0.0.1:${cdpPort}/json/list`, { signal: AbortSignal.timeout(1000) });
+      if (res.ok) {
+        const targets = await res.json();
+        const page = targets.find((t) => t.type === 'page' && /index\.html/.test(t.url ?? ''));
+        if (page && page.webSocketDebuggerUrl) return page;
+      }
+    } catch { /* 继续等 */ }
+    await sleep(300);
+  }
+  throw new Error('等待 Electron 页面 CDP target 超时（Electron 可能未启动或远程调试未开启）');
+}
+
+function killTree(pid) {
+  return new Promise((resolve) => {
+    if (!pid) return resolve();
+    if (process.platform === 'win32') {
+      spawn('taskkill.exe', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore' })
+        .once('exit', () => resolve());
+      setTimeout(resolve, 8000);
+    } else {
+      try { process.kill(pid, 'SIGTERM'); } catch { /* 已退出 */ }
+      resolve();
+    }
+  });
+}
+
+async function main() {
+  console.log('[frontend smoke] 开始');
+  assert.ok(fs.existsSync(electronExe), `Electron 不存在：${electronExe}`);
+
+  // ---------- 0. 真实静态构建 ----------
+  const build = spawnSync(node, [path.join(appRoot, 'scripts/build-frontend.mjs')], {
+    cwd: appRoot, stdio: 'inherit', env: process.env,
+  });
+  assert.equal(build.status, 0, '前端静态构建失败');
+  const rendererHtml = path.join(frontendRoot, '.vite/renderer/opc-agent-renderer/index.html');
+  assert.ok(fs.existsSync(rendererHtml), '静态构建应产出 renderer index.html');
+  assert.ok(fs.statSync(path.join(frontendRoot, '.vite/build/main.cjs')).size > 1000, 'main.cjs 构建结果异常');
+  assert.ok(fs.statSync(path.join(frontendRoot, '.vite/build/preload.cjs')).size > 1000, 'preload.cjs 构建结果异常');
+  ok('esbuild 静态构建产出 .vite（main/preload/renderer）');
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'opc-ui7-smoke-'));
+  const dataDir = path.join(root, 'data');
+  const profileDir = path.join(root, 'electron-profile');
+  const devDataDir = path.join(root, 'dev-data');
+  const devProfileDir = path.join(root, 'dev-electron-profile');
+  for (const dir of [dataDir, profileDir, devDataDir, devProfileDir]) fs.mkdirSync(dir, { recursive: true });
+
+  let backend = null;
+  let proxy = null;
+  let electron = null;
+  let cdp = null;
+  let devChild = null;
+  let probeServer = null;
+  const electronLog = { text: '' };
+
+  try {
+    // ---------- 1. 隔离后端 + 两个 pending 复核 ----------
+    const backendPort = await freePort();
+    backend = await startBackend({ dataDir, port: backendPort });
+    const tenant = 'local';
+    const inbound = await req(backend.base, '/api/events', {
+      method: 'POST',
+      body: JSON.stringify({
+        tenant_id: tenant, kind: 'lead.inbound', actor: 'customer',
+        payload: { name: 'UI7 启动验收', channel: '小红书', intent: '验证前端启动与刷新', source: 'inbound' },
+      }),
+    });
+    assert.equal(inbound.status, 201, JSON.stringify(inbound.body));
+    const sid = inbound.body.session_id;
+    const second = await req(backend.base, '/api/events', {
+      method: 'POST',
+      body: JSON.stringify({
+        tenant_id: tenant, session_id: sid, kind: 'lead.inbound', actor: 'customer',
+        payload: { name: 'UI7 刷新验收', channel: '即刻', intent: '验证刷新不丢草稿', source: 'inbound' },
+      }),
+    });
+    assert.equal(second.status, 201, JSON.stringify(second.body));
+    const seeded = await waitFor('种子复核就位', async () => {
+      const r = await req(backend.base, `/api/reviews?session_id=${sid}&tenant_id=${tenant}`);
+      return r.body.reviews?.length >= 2 ? r.body.reviews : null;
+    }, 20_000);
+    assert.equal(seeded.length, 2, '需要两条 pending 复核才能验证列表重建');
+    assert.ok(seeded.every((r) => r.status === 'pending'));
+    ok('隔离后端跑出完整链，同一 session 有 2 条 pending 复核');
+
+    // ---------- 2. 故障代理 + 真实 Electron 启动 ----------
+    proxy = await startFaultProxy(backend.base);
+    const cdpPort = await freePort();
+    const env = {
+      ...process.env,
+      OPC_BACKEND_URL: proxy.base,
+      OPC_DATA_DIR: dataDir,
+      OPC_REQUEST_TIMEOUT_MS: String(REQUEST_TIMEOUT_MS),
+    };
+    delete env.ELECTRON_RUN_AS_NODE;
+    electron = spawn(electronExe, [
+      frontendRoot,
+      `--remote-debugging-port=${cdpPort}`,
+      `--user-data-dir=${profileDir}`,
+    ], { cwd: appRoot, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    const consume = (chunk) => { electronLog.text = (electronLog.text + chunk.toString()).slice(-40_000); };
+    electron.stdout.on('data', consume);
+    electron.stderr.on('data', consume);
+
+    const target = await findPageTarget(cdpPort);
+    cdp = await CdpClient.connect(target.webSocketDebuggerUrl);
+    ok('真实 Electron 已启动，CDP 已连到页面');
+
+    // ---------- 3. 静态启动：file:// + 桥接 + health + UI ----------
+    const loadedUrl = await cdp.eval('location.href');
+    assert.match(loadedUrl, /^file:\/\/\/.*\.vite\/renderer\/opc-agent-renderer\/index\.html(#.*)?$/i, `必须 loadFile 静态页面，实际 ${loadedUrl}`);
+    assert.equal(new URL(loadedUrl).port, '', '不得连接任何 dev server 端口');
+    ok('页面来自静态 build（file:// …/.vite/renderer/opc-agent-renderer/index.html）');
+
+    const bridge = await cdp.eval(`(() => {
+      const keys = ['health','reviews','audit','decideReview','openPath','revealPath','latestSession','injectLead','resume'];
+      return { has: !!window.opc, missing: keys.filter((k) => typeof window.opc?.[k] !== 'function') };
+    })()`);
+    assert.equal(bridge.has, true, 'preload 未暴露 window.opc');
+    assert.deepEqual(bridge.missing, [], `桥接缺少方法：${bridge.missing}`);
+    const health = await cdp.eval('window.opc.health().then((h) => ({ ok: h.ok, version: h.version }))');
+    assert.equal(health.ok, true);
+    assert.match(health.version, /^\d+\.\d+\.\d+$/);
+    ok('preload 桥接完整，health 真实连通（v' + health.version + '）');
+
+    await waitFor('demo UI 渲染', () => cdp.eval(`document.querySelectorAll('.rail__btn').length >= 4`));
+    assert.equal(await cdp.eval(`document.title`), 'Owner · 员工工作台（前端设计演示）');
+    ok('demo UI（导航/会话/主区）在真实窗口内渲染');
+
+    await waitFor('session 自动恢复', async () => {
+      const text = await cdp.eval(`document.getElementById('opc-sid').textContent`);
+      return /^[0-9a-f-]{36}$/.test(text) ? text : null;
+    }, 20_000);
+    assert.equal(await cdp.eval(`document.getElementById('opc-sid').textContent`), sid, '应自动选中最近一个 session');
+    ok('真实工作区自动恢复最近 session');
+
+    // 面板默认收起：展开后才能走 15s 定时刷新
+    await cdp.eval(`(() => { const p = document.getElementById('opc-live'); if (p.classList.contains('min')) document.getElementById('opc-toggle').click(); return !p.classList.contains('min'); })()`);
+    await waitFor('复核卡片出现', () => cdp.eval(`document.querySelectorAll('#opc-reviews .opc-card').length === 2`), 20_000);
+    assert.equal(await cdp.eval(`document.querySelectorAll('#opc-reviews textarea.opc-input').length`), 2);
+    ok('复核列表渲染 2 条 pending，并给出理由输入框');
+
+    const keys = seeded.map((r) => r.item_key);
+    const draftKey = keys[0];
+    const otherKey = keys[1];
+
+    // ---------- 4. 15 秒刷新重建列表：打回理由与焦点不丢 ----------
+    const draft = '打回理由草稿：引用超出 7 天窗口，下次先锚定本周内容';
+    await cdp.eval(`(() => {
+      const ta = document.getElementById('reason-${draftKey}');
+      ta.focus(); ta.value = ${JSON.stringify(draft)};
+      ta.setSelectionRange(ta.value.length, ta.value.length);
+      return document.activeElement === ta;
+    })()`);
+    // 另一条在刷新前被决定：下一次轮询必须真正重建列表（签名变化），用来验证草稿搬运
+    const approved = await req(backend.base, '/api/reviews/decide', {
+      method: 'POST',
+      body: JSON.stringify({ session_id: sid, tenant_id: tenant, item_key: otherKey, decision: 'approved', reason: 'UI7 刷新验证' }),
+    });
+    assert.equal(approved.status, 200, JSON.stringify(approved.body));
+    const badgeSel = `.opc-card[data-item-key="${otherKey}"] .opc-badge`;
+    await waitFor('15s 定时刷新完成列表重建', async () => {
+      const status = await cdp.eval(`(document.querySelector('${badgeSel}') || {}).textContent`);
+      return status === 'approved' ? status : null;
+    }, 25_000, 250);
+    assert.equal(await cdp.eval(`document.getElementById('reason-${draftKey}')?.value`), draft, '定时刷新后打回理由丢失');
+    assert.equal(await cdp.eval(`document.activeElement && document.activeElement.id`), `reason-${draftKey}`, '定时刷新后焦点丢失');
+    const selection = await cdp.eval(`(() => { const ta = document.getElementById('reason-${draftKey}'); return [ta.selectionStart, ta.selectionEnd]; })()`);
+    assert.deepEqual(selection, [draft.length, draft.length], '定时刷新后光标位置丢失');
+    ok('15s 定时刷新重建列表，打回理由/焦点/光标位置均保留');
+
+    // ---------- 5. 复核动作：打回反馈与审核摘要分离 ----------
+    await cdp.eval(`document.querySelector('.opc-card[data-item-key="${draftKey}"] [data-act="rejected"]').click()`);
+    await waitFor('打回动作反馈', async () => {
+      const text = await cdp.eval(`document.getElementById('opc-action').textContent`);
+      return text.includes('已打回') ? text : null;
+    }, 15_000);
+    await waitFor('打回状态落地', async () => {
+      const status = await cdp.eval(`document.querySelector('.opc-card[data-item-key="${draftKey}"] .opc-badge')?.textContent`);
+      return status === 'rejected' ? status : null;
+    }, 15_000);
+    const summaryAfterDecide = await cdp.eval(`document.getElementById('opc-summary').textContent`);
+    assert.match(summaryAfterDecide, /^审核：/u, `审核摘要被操作反馈污染：${summaryAfterDecide}`);
+    ok('打回动作反馈独立显示，审核摘要仍是审核结论');
+
+    // ---------- 6. 打开/定位失败反馈独立于审核摘要 ----------
+    await proxy.setMode('fakePath');
+    await cdp.eval(`document.getElementById('opc-refresh').click()`);
+    await waitFor('越界复核路径生效', async () => {
+      const p = await cdp.eval(`document.querySelector('#opc-reviews .opc-path')?.textContent`);
+      return p && p.includes('win.ini') ? p : null;
+    }, 15_000);
+    await cdp.eval(`document.querySelector('#opc-reviews .opc-card [data-act="open"]').click()`);
+    await waitFor('打开失败反馈', async () => {
+      const text = await cdp.eval(`document.getElementById('opc-action').textContent`);
+      return text.includes('打开失败') && text.includes('E_PATH_OUT_OF_SCOPE') ? text : null;
+    }, 15_000);
+    const summaryAfterOpen = await cdp.eval(`document.getElementById('opc-summary').textContent`);
+    assert.match(summaryAfterOpen, /^审核：/u, `打开失败污染了审核摘要：${summaryAfterOpen}`);
+    ok('打开失败（越界路径被 IPC 拒绝）只进操作反馈，审核摘要不变');
+
+    // ---------- 7. audit 失败不隐藏 reviews ----------
+    await proxy.setMode('audit500');
+    await cdp.eval(`document.getElementById('opc-refresh').click()`);
+    await waitFor('audit 失败反馈', async () => {
+      const text = await cdp.eval(`document.getElementById('opc-summary').textContent`);
+      return text.includes('审核结论读取失败') && text.includes('E_TEST_AUDIT_DOWN') ? text : null;
+    }, 15_000);
+    const cardsWhileAuditDown = await cdp.eval(`document.querySelectorAll('#opc-reviews .opc-card').length`);
+    assert.ok(cardsWhileAuditDown >= 1, 'audit 失败后复核列表被隐藏');
+    ok(`audit 失败时保留复核列表（${cardsWhileAuditDown} 条）并明确报错`);
+
+    // ---------- 8. reviews 非 JSON：不清空列表，反馈可理解 ----------
+    await proxy.setMode('reviewsHtml');
+    await cdp.eval(`document.getElementById('opc-refresh').click()`);
+    await waitFor('非 JSON 反馈', async () => {
+      const text = await cdp.eval(`document.getElementById('opc-action').textContent`);
+      return text.includes('不是 JSON') && text.includes('HTTP 200') ? text : null;
+    }, 15_000);
+    assert.ok((await cdp.eval(`document.querySelectorAll('#opc-reviews .opc-card').length`)) >= 1, 'reviews 读取失败时清空了已有列表');
+    ok('reviews 返回非 JSON 时给出“不是 JSON（HTTP 200）”反馈，已有列表保留');
+
+    // ---------- 9. 刷新按钮同时刷新 health ----------
+    await proxy.setMode('health500');
+    await cdp.eval(`document.getElementById('opc-refresh').click()`);
+    await waitFor('health 失败反馈', async () => {
+      const text = await cdp.eval(`document.getElementById('opc-backend-status').textContent`);
+      return text.includes('未连接') && text.includes('E_TEST_HEALTH_DOWN') ? text : null;
+    }, 15_000);
+    await proxy.setMode('ok');
+    await cdp.eval(`document.getElementById('opc-refresh').click()`);
+    await waitFor('health 恢复', async () => {
+      const text = await cdp.eval(`document.getElementById('opc-backend-status').textContent`);
+      return text.includes('已连接') ? text : null;
+    }, 15_000);
+    ok('刷新按钮同时刷新 health：后端故障→恢复能实时反映');
+
+    // ---------- 10. 超时：有限时间内给出可理解反馈 ----------
+    await proxy.setMode('slowAudit');
+    await cdp.eval(`document.getElementById('opc-refresh').click()`);
+    const timeoutText = await waitFor('超时反馈', async () => {
+      const text = await cdp.eval(`document.getElementById('opc-summary').textContent`);
+      return text.includes('请求超时') && text.includes(`${REQUEST_TIMEOUT_MS}ms`) ? text : null;
+    }, 15_000);
+    assert.ok((await cdp.eval(`document.querySelectorAll('#opc-reviews .opc-card').length`)) >= 1, '超时后列表被清空');
+    await proxy.setMode('ok');
+    await cdp.eval(`document.getElementById('opc-refresh').click()`);
+    await waitFor('超时后恢复', async () => {
+      const text = await cdp.eval(`document.getElementById('opc-summary').textContent`);
+      return text.startsWith('审核：') ? text : null;
+    }, 15_000);
+    ok('慢响应按 ' + REQUEST_TIMEOUT_MS + 'ms 超时并明确提示，列表保留');
+
+    // ---------- 11. 视图切换后面板高度重算 ----------
+    const heightInChat = Number.parseFloat(await cdp.eval(`document.getElementById('opc-live').style.maxHeight`));
+    assert.ok(heightInChat > 0, `聊天视图面板高度异常：${heightInChat}`);
+    await cdp.eval(`document.querySelector('.rail__btn[data-id="settings"]').click()`);
+    await waitFor('切到设置视图', async () => (await cdp.eval(`document.getElementById('app').dataset.view`)) === 'settings');
+    await waitFor('设置视图上面板高度重算', async () => {
+      const h = Number.parseFloat(await cdp.eval(`document.getElementById('opc-live').style.maxHeight`));
+      return h > heightInChat + 20 ? h : null;
+    }, 8000);
+    await cdp.eval(`document.querySelector('.rail__btn[data-id="chat"]').click()`);
+    await waitFor('切回消息视图', async () => (await cdp.eval(`document.getElementById('app').dataset.view`)) === 'chat');
+    ok('切换看板/设置视图后面板高度按停靠区重算（' + heightInChat + 'px → 更高）');
+
+    // ---------- 12. 无控制台异常 ----------
+    const consoleErrors = cdp.consoleErrors();
+    assert.deepEqual(consoleErrors, [], `页面出现控制台错误：\n${consoleErrors.join('\n')}`);
+    ok('全程无未捕获异常 / console.error');
+
+    cdp.close(); cdp = null;
+    await killTree(electron.pid); electron = null;
+    await proxy.close(); proxy = null;
+    await backend.stop(); backend = null;
+
+    // ---------- 13. dev.mjs 冷启动：不注入死 renderer 地址 ----------
+    const devPort = await freePort();
+    const rendererProbePort = await freePort();
+    let probeHits = 0;
+    probeServer = http.createServer((_req, res) => { probeHits++; res.writeHead(500); res.end('no dev server expected'); });
+    await new Promise((resolve, reject) => {
+      probeServer.once('error', reject);
+      probeServer.listen(rendererProbePort, '127.0.0.1', resolve);
+    });
+    const devLog = { text: '' };
+    const devEnv = {
+      ...process.env,
+      OPC_PORT: String(devPort),
+      OPC_DATA_DIR: devDataDir,
+      // 旧实现会把这个端口注入成 OPC_RENDERER_URL；新实现必须完全不碰它
+      OPC_RENDERER_PORT: String(rendererProbePort),
+    };
+    delete devEnv.ELECTRON_RUN_AS_NODE;
+    devChild = spawn(node, [path.join(appRoot, 'scripts/dev.mjs')], {
+      cwd: appRoot, env: devEnv, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
+    });
+    const consumeDev = (chunk) => { devLog.text = (devLog.text + chunk.toString()).slice(-40_000); };
+    devChild.stdout.on('data', consumeDev);
+    devChild.stderr.on('data', consumeDev);
+    await waitFor('dev.mjs 后端就绪并启动前端', async () => {
+      if (devChild.exitCode !== null) throw new Error(`dev.mjs 提前退出（${devChild.exitCode}）：\n${devLog.text.slice(-4000)}`);
+      return /后端就绪，构建并启动前端 Electron/.test(devLog.text);
+    }, 90_000, 300);
+    const devHealth = await req(`http://127.0.0.1:${devPort}`, '/api/health');
+    assert.equal(devHealth.status, 200, 'dev.mjs 拉起的后端 health 不通');
+    await sleep(4000);
+    assert.equal(probeHits, 0, `dev.mjs 仍向 renderer 端口 ${rendererProbePort} 注入地址（收到 ${probeHits} 次请求）`);
+    assert.equal(devChild.exitCode, null, `前端启动后 dev.mjs 主进程退出：\n${devLog.text.slice(-4000)}`);
+    assert.equal(/\[dev\] frontend 退出/.test(devLog.text), false, `前端进程启动失败：\n${devLog.text.slice(-4000)}`);
+    ok('dev.mjs 冷启动：后端就绪→静态构建→Electron 启动，且未向任何 renderer 端口注入地址');
+
+    console.log(`[frontend smoke] 全部通过（${passed} 项）`);
+  } finally {
+    if (cdp) { try { cdp.close(); } catch { /* 已断开 */ } }
+    if (electron) await killTree(electron.pid);
+    if (proxy) { try { await proxy.close(); } catch { /* 已关闭 */ } }
+    if (backend) { try { await backend.stop(); } catch { /* 已停止 */ } }
+    if (devChild) await killTree(devChild.pid);
+    if (probeServer) await new Promise((resolve) => probeServer.close(resolve));
+    // Windows 上 Electron 退出后短暂仍持有句柄；清理失败不应让已通过的验收变成失败。
+    for (let i = 0; i < 8; i++) {
+      try { fs.rmSync(root, { recursive: true, force: true }); break; }
+      catch { await sleep(500); }
+    }
+    if (electronLog.text) console.log('--- Electron 输出尾部 ---\n' + electronLog.text.slice(-3000));
+  }
+}
+
+main().catch((err) => {
+  console.error('[frontend smoke] 失败:', err);
+  process.exit(1);
+});
