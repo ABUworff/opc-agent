@@ -57,6 +57,12 @@ async function main() {
   assert.equal(bad.body.error.code, 'E_SCHEMA_INVALID');
   ok('draft-07 契约拒绝多余字段');
 
+  // 2b. 非法 JSON 必须是调用方错误 400 E_BAD_JSON，不能落成 500 E_INTERNAL
+  const badJson = await req('/api/sessions', { method: 'POST', body: '{ this is not json' });
+  assert.equal(badJson.status, 400);
+  assert.equal(badJson.body.error.code, 'E_BAD_JSON');
+  ok('非法 JSON 返回 400 E_BAD_JSON');
+
   // 3. 建 tenant + session
   const created = await req('/api/sessions', {
     method: 'POST',
@@ -67,14 +73,29 @@ async function main() {
   assert.ok(session_id && tenant_id === TENANT);
   ok(`session 创建 ${session_id}`);
 
+  // 3b. session_create 走统一 invoke：一次请求只创建一个 session，不因重试重复创建
+  const list = await req(`/api/sessions?tenant_id=${TENANT}`);
+  assert.equal(list.status, 200);
+  assert.equal(list.body.sessions.length, 1, `应只创建 1 个 session，实际 ${JSON.stringify(list.body.sessions)}`);
+  assert.equal(list.body.sessions[0].session_id, session_id);
+  ok('session_create 单次请求只创建一个 session（invoke 不重试建会话）');
+
   // 4. session 可查且强制带 tenant
   const got = await req(`/api/sessions/${session_id}?tenant_id=${TENANT}`);
   assert.equal(got.status, 200);
   assert.equal(got.body.session_id, session_id);
   ok('session 按 tenant 查询成功');
 
+  // 4b. 缺 tenant_id 不得退化成全局按 id 查（历史缺陷：可跨租户读取）
+  const noTenant = await req(`/api/sessions/${session_id}`);
+  assert.equal(noTenant.status, 400);
+  assert.equal(noTenant.body.error.code, 'E_TENANT_ID_INVALID');
+  assert.equal(noTenant.body.session_id, undefined);
+  ok('session 详情缺 tenant_id 被拒绝，不泄漏 session');
+
   const wrongTenant = await req(`/api/sessions/${session_id}?tenant_id=other-tenant`);
   assert.equal(wrongTenant.status, 404);
+  assert.equal(wrongTenant.body.session_id, undefined);
   ok('跨租户查询被拒绝');
 
   // 5. trace 落库可查（session_create 自身也留 trace）
