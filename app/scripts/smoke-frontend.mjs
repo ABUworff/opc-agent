@@ -10,8 +10,11 @@
  *  5. audit 失败不隐藏 reviews；reviews 失败不清空已有列表。
  *  6. 刷新按钮同时刷新 health（面板连接状态跟随后端真实状态）。
  *  7. preload 对非 JSON 响应与超时给出可理解反馈。
- *  8. 切换视图后面板高度重算。
- *  9. dev.mjs 冷启动：后端就绪后构建并拉起 Electron，且不再向任何 renderer 端口注入地址。
+ *  8. contextBridge 结构化 rejection：直接调用一个 404 API，renderer 侧
+ *     必须拿到 code=E_SESSION_NOT_FOUND 与 status=404，而不是只剩 message。
+ *  9. 连接被掐断时给出可理解反馈，且列表保留。
+ * 10. 切换视图后面板高度重算。
+ * 11. dev.mjs 冷启动：后端就绪后构建并拉起 Electron，且不再向任何 renderer 端口注入地址。
  *
  * 隔离要求：独立 dataRoot、后端端口、CDP 端口与 Electron profile；不写主检出 app/data。
  * 故障注入用本地代理制造真实 HTTP 故障（500 / 非 JSON / 慢响应 / 越界路径），
@@ -157,6 +160,11 @@ async function startFaultProxy(upstream) {
     }
     if (mode === 'reviewsHtml' && url.pathname === '/api/reviews') {
       send(200, 'text/html; charset=utf-8', '<html><body>gateway ok</body></html>');
+      return;
+    }
+    if (mode === 'dropAudit' && url.pathname === '/api/audit') {
+      // 直接掐断连接：fetch 抛网络错误，而不是超时或 HTTP 错误
+      req.socket.destroy();
       return;
     }
     if (mode === 'slowAudit' && url.pathname === '/api/audit') await sleep(state.slowMs);
@@ -390,6 +398,18 @@ async function main() {
     assert.match(health.version, /^\d+\.\d+\.\d+$/);
     ok('preload 桥接完整，health 真实连通（v' + health.version + '）');
 
+    // ---------- 3.1 结构化 rejection：contextBridge 不能只留下 message ----------
+    const rejection = await cdp.eval(`window.opc.reviews('00000000-0000-0000-0000-000000000000', 'local').then(
+      () => ({ resolved: true }),
+      (e) => ({ resolved: false, message: String(e && e.message), code: e && e.code, status: e && e.status, name: e && e.name })
+    )`);
+    assert.equal(rejection.resolved, false, '不存在的 session 应 reject');
+    assert.equal(rejection.code, 'E_SESSION_NOT_FOUND', `renderer 侧应保留后端错误码，实际 ${JSON.stringify(rejection)}`);
+    assert.equal(rejection.status, 404, `renderer 侧应保留 HTTP 状态，实际 ${JSON.stringify(rejection)}`);
+    assert.match(rejection.message, /E_SESSION_NOT_FOUND/);
+    assert.match(rejection.message, /HTTP 404/);
+    ok('404 API 的 rejection 跨 contextBridge 保留 code=E_SESSION_NOT_FOUND、status=404，message 仍可读');
+
     await waitFor('demo UI 渲染', () => cdp.eval(`document.querySelectorAll('.rail__btn').length >= 4`));
     assert.equal(await cdp.eval(`document.title`), 'Owner · 员工工作台（前端设计演示）');
     ok('demo UI（导航/会话/主区）在真实窗口内渲染');
@@ -476,6 +496,16 @@ async function main() {
     const cardsWhileAuditDown = await cdp.eval(`document.querySelectorAll('#opc-reviews .opc-card').length`);
     assert.ok(cardsWhileAuditDown >= 1, 'audit 失败后复核列表被隐藏');
     ok(`audit 失败时保留复核列表（${cardsWhileAuditDown} 条）并明确报错`);
+
+    // ---------- 7.1 连接被掐断：反馈可理解，列表保留 ----------
+    await proxy.setMode('dropAudit');
+    await cdp.eval(`document.getElementById('opc-refresh').click()`);
+    await waitFor('连接错误反馈', async () => {
+      const text = await cdp.eval(`document.getElementById('opc-summary').textContent`);
+      return text.includes('审核结论读取失败') && text.includes('无法连接后端') ? text : null;
+    }, 15_000);
+    assert.ok((await cdp.eval(`document.querySelectorAll('#opc-reviews .opc-card').length`)) >= 1, '连接错误后列表被清空');
+    ok('连接被掐断时反馈“无法连接后端”，复核列表保留');
 
     // ---------- 8. reviews 非 JSON：不清空列表，反馈可理解 ----------
     await proxy.setMode('reviewsHtml');

@@ -2,9 +2,13 @@
  * preload 桥接：contextBridge 暴露最小 API 给 renderer
  * 后端地址由环境变量指定（默认 127.0.0.1:4317），renderer 不直接拼 URL。
  *
- * 请求约定：后端错误体是 { error: { code, message } }。这里把 HTTP 状态、
- * 非 JSON 响应和超时都翻译成带 code 的 Error，renderer 只负责显示 message，
- * 排障时仍能拿到后端原始错误码（err.code）与状态码（err.status）。
+ * 请求约定：后端错误体是 { error: { code, message } }。
+ * 失败时 Promise 以「可克隆的普通对象」reject，而不是 Error 实例：
+ *   { name: 'BridgeError', message: string, code: string, status?: number }
+ * 原因：contextBridge 跨上下文只保留 Error 的标准 message（自定义字段会丢），
+ * 普通对象才是可克隆的结构化载荷。message 仍是一句人可读的话（含后端错误码
+ * 与 HTTP 状态），所以 renderer 里 catch (err) { err.message } 的写法保持可用；
+ * 排障需要的 err.code / err.status 也能真正到达 renderer。
  */
 import { contextBridge, ipcRenderer } from 'electron';
 
@@ -12,16 +16,17 @@ const BACKEND = process.env.OPC_BACKEND_URL ?? 'http://127.0.0.1:4317';
 /** 单次请求上限；真实演习链较慢，默认 60s，可用 OPC_REQUEST_TIMEOUT_MS 覆盖。 */
 const REQUEST_TIMEOUT_MS = Number(process.env.OPC_REQUEST_TIMEOUT_MS ?? 60000);
 
-interface BridgeError extends Error {
+interface BridgeFailure {
+  name: 'BridgeError';
+  message: string;
   code: string;
   status?: number;
 }
 
-function bridgeError(message: string, code: string, status?: number): BridgeError {
-  const err = new Error(message) as BridgeError;
-  err.code = code;
-  if (status !== undefined) err.status = status;
-  return err;
+function bridgeFailure(message: string, code: string, status?: number): BridgeFailure {
+  const failure: BridgeFailure = { name: 'BridgeError', message, code };
+  if (status !== undefined) failure.status = status;
+  return failure;
 }
 
 function brief(text: string): string {
@@ -44,13 +49,13 @@ async function request<T>(pathname: string, init?: RequestInit): Promise<T> {
     text = await res.text();
   } catch (err) {
     if (controller.signal.aborted) {
-      throw bridgeError(
+      throw bridgeFailure(
         `请求超时（${REQUEST_TIMEOUT_MS}ms）：${pathname}。后端可能仍在处理，稍后刷新确认。`,
         'E_BRIDGE_TIMEOUT',
       );
     }
     const detail = err instanceof Error ? err.message : String(err);
-    throw bridgeError(`无法连接后端（${BACKEND}）：${detail}`, 'E_BRIDGE_UNREACHABLE');
+    throw bridgeFailure(`无法连接后端（${BACKEND}）：${detail}`, 'E_BRIDGE_UNREACHABLE');
   } finally {
     clearTimeout(timer);
   }
@@ -61,7 +66,7 @@ async function request<T>(pathname: string, init?: RequestInit): Promise<T> {
   } catch {
     // 网关 502 / 代理返回 HTML / 空响应都可能走到这里，不能当成正常结果。
     const statusText = res.statusText ? ` ${res.statusText}` : '';
-    throw bridgeError(
+    throw bridgeFailure(
       `后端返回的不是 JSON（HTTP ${res.status}${statusText}）：${brief(text)}`,
       'E_BRIDGE_NOT_JSON',
       res.status,
@@ -72,7 +77,7 @@ async function request<T>(pathname: string, init?: RequestInit): Promise<T> {
   if (!res.ok) {
     const code = apiError?.code ?? `E_HTTP_${res.status}`;
     const message = apiError?.message || res.statusText || '请求失败';
-    throw bridgeError(`${message}（${code} · HTTP ${res.status}）`, code, res.status);
+    throw bridgeFailure(`${message}（${code} · HTTP ${res.status}）`, code, res.status);
   }
   return body as T;
 }
