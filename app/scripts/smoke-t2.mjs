@@ -3,17 +3,22 @@
  * 验收点：双向触发 → seq 严格递增 → 落库可查 → trace 串联 → drain 重放 → 跨租户隔离
  *        → 并发 drain / 自动处理×drain 只执行一次 handler → 失败后可重放
  *        → agent/memory 会话拒绝业务事件注入
+ *        → listByKind 在 >10000 条历史后仍返回完整类型序列、租户隔离
  * 文件类断言按 OPC_DATA_DIR（默认 process.cwd()/data）读取，与 smoke-t7 一致：
  * 后端用自定义 dataRoot 启动时，本脚本必须带同一个 OPC_DATA_DIR。
  */
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const BASE = process.env.OPC_URL ?? 'http://127.0.0.1:4317';
 const RUN = Date.now();
 const TENANT = 't2-smoke-' + RUN;
 const DATA_ROOT = path.resolve(process.env.OPC_DATA_DIR ?? path.join(process.cwd(), 'data'));
+// 子进程直接调 trigger 公共接口（listByKind 不是 HTTP 路由），cwd 必须在 app 根才能解析 tsx 与 workspace
+const APP_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 let passed = 0;
 function ok(label) { passed++; console.log(`  ✓ ${label}`); }
@@ -350,6 +355,117 @@ async function main() {
   ], '越界注入不得给业务 session 追加事件');
   assertEachEventRunsOnce(evsT, await sessionTraces(sidT, TT), '越界注入后');
   ok('agent/memory session 注入业务事件明确失败（含 auto_process=false），零事件/零 trace/无嵌套链');
+
+  // ---------- 14. listByKind：>10000 条历史后仍返回完整类型序列，且强制租户隔离 ----------
+  // 背景：复核曾用 list(...,10000) 做全链去重，长会话的尾部 review.requested 被固定窗口截断，
+  // 导致重复投递。trigger 作为 events 所有者提供无窗口的类型查询，本段用真实入队的历史验证。
+  const TK = `t2-kind-${RUN}`;
+  const FOREIGN_TENANT = `${TK}-foreign`;
+  const FILLER = 10050;
+  const kindSession = await req('/api/sessions', { method: 'POST', body: JSON.stringify({ tenant_id: TK }) });
+  assert.equal(kindSession.status, 201, JSON.stringify(kindSession.body));
+  const sidK = kindSession.body.session_id;
+
+  // seq=1：链路上早已存在的复核事件（HTTP 入队，真实路径）
+  const oldReview = await req('/api/events', {
+    method: 'POST',
+    body: JSON.stringify({
+      tenant_id: TK, session_id: sidK, kind: 'review.requested', actor: 'system', auto_process: false,
+      payload: { marker: 'old-review-request' },
+    }),
+  });
+  assert.equal(oldReview.status, 201, JSON.stringify(oldReview.body));
+  assert.equal(oldReview.body.seq, 1);
+
+  // 子进程：走 eventQueue.enqueue 直接堆 10050 条其他类型历史 + 尾部一条同类事件，再查接口。
+  // 用真实队列入队（seq 分配/落库/trace），不手写 events 行冒充历史。
+  const kindProbe = String.raw`
+import { initDb, getDb } from './packages/backend/src/data/db.ts';
+import { eventQueue } from './packages/backend/src/trigger/queue.ts';
+
+const sess = process.env.T2_KIND_SESSION;
+const tenant = process.env.T2_KIND_TENANT;
+const foreign = process.env.T2_KIND_FOREIGN;
+const filler = Number(process.env.T2_KIND_FILLER);
+initDb(process.env.T2_KIND_DATA_ROOT);
+
+for (let i = 0; i < filler; i++) {
+  await eventQueue.enqueue({
+    tenant_id: tenant, session_id: sess, kind: 'health.ping', actor: 'system', payload: { i },
+  }, sess, false);
+}
+// 尾部同类事件：seq 已超过 10000，旧 list(...,10000) 的固定窗口看不到
+const tail = await eventQueue.enqueue({
+  tenant_id: tenant, session_id: sess, kind: 'review.requested', actor: 'system',
+  payload: { marker: 'tail-after-10k' },
+}, sess, false);
+
+// 同 session 下伪造一条外租户事件：租户过滤必须排除它，而不是靠“session 不存在”碰巧为空
+const db = getDb().sqlite;
+db.prepare('INSERT INTO events (session_id, tenant_id, type, payload, at, seq, actor, status) VALUES (?,?,?,?,?,?,?,?)')
+  .run(sess, foreign, 'review.requested', JSON.stringify({ marker: 'foreign-tenant' }), new Date().toISOString(), 1, 'system', 'pending');
+
+const reviews = eventQueue.listByKind(sess, tenant, 'review.requested');
+const pings = eventQueue.listByKind(sess, tenant, 'health.ping');
+const foreignRows = eventQueue.listByKind(sess, foreign, 'review.requested');
+const windowed = eventQueue.list(sess, tenant, 10000);
+let missingFilter = false;
+try {
+  eventQueue.listByKind('', tenant, 'review.requested');
+} catch (err) {
+  missingFilter = String(err instanceof Error ? err.message : err).startsWith('E_MISSING_FILTER');
+}
+db.prepare('DELETE FROM events WHERE session_id = ? AND tenant_id = ?').run(sess, foreign);
+
+console.log(JSON.stringify({
+  tailSeq: tail.seq,
+  reviewSeqs: reviews.map((e) => e.seq),
+  reviewKinds: [...new Set(reviews.map((e) => e.kind))],
+  reviewCount: reviews.length,
+  pingCount: pings.length,
+  foreignCount: foreignRows.length,
+  foreignMarkers: foreignRows.map((e) => e.payload?.marker),
+  ownForeignLeak: reviews.some((e) => e.payload?.marker === 'foreign-tenant'),
+  windowedCount: windowed.length,
+  windowedHasOld: windowed.some((e) => e.seq === 1),
+  windowedHasTail: windowed.some((e) => e.seq === tail.seq),
+  oldMarker: reviews.find((e) => e.seq === 1)?.payload?.marker,
+  tailMarker: reviews.find((e) => e.seq === tail.seq)?.payload?.marker,
+  missingFilter,
+}));
+`;
+  const probe = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', kindProbe], {
+    cwd: APP_ROOT,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      T2_KIND_SESSION: sidK,
+      T2_KIND_TENANT: TK,
+      T2_KIND_FOREIGN: FOREIGN_TENANT,
+      T2_KIND_FILLER: String(FILLER),
+      T2_KIND_DATA_ROOT: DATA_ROOT,
+    },
+  });
+  assert.equal(probe.status, 0, `listByKind 子进程失败: ${probe.error?.message ?? ''} ${probe.stderr || probe.stdout}`);
+  const kind = JSON.parse(probe.stdout.trim().split('\n').at(-1));
+
+  assert.equal(kind.tailSeq, FILLER + 2, `尾部事件 seq 应为 ${FILLER + 2}，实际 ${kind.tailSeq}`);
+  assert.deepEqual(kind.reviewSeqs, [1, FILLER + 2], `listByKind 应返回首尾两条同类事件，实际 ${JSON.stringify(kind.reviewSeqs)}`);
+  assert.deepEqual(kind.reviewKinds, ['review.requested'], 'listByKind 不得混入其他 kind');
+  assert.equal(kind.reviewCount, 2);
+  assert.equal(kind.pingCount, FILLER, `health.ping 应查到全部 ${FILLER} 条，实际 ${kind.pingCount}`);
+  assert.equal(kind.oldMarker, 'old-review-request');
+  assert.equal(kind.tailMarker, 'tail-after-10k');
+  assert.equal(kind.foreignCount, 1, '外租户同 session 的事件只能在该租户下查到');
+  assert.deepEqual(kind.foreignMarkers, ['foreign-tenant']);
+  assert.equal(kind.ownForeignLeak, false, '本租户查询不得捞到外租户事件');
+  assert.equal(kind.missingFilter, true, 'listByKind 必须拒绝缺失 session/tenant 的查询');
+  // 对照旧能力：固定 10000 窗口能看到开头，但看不到 seq 10001 之后的尾部事件——
+  // 这正是复核改用 listByKind 的原因；list 自身默认限制与语义保持不变。
+  assert.equal(kind.windowedCount, 10000, 'list 的 10000 limit 语义保持不变');
+  assert.equal(kind.windowedHasOld, true);
+  assert.equal(kind.windowedHasTail, false, '固定窗口不应看到历史之后的新事件（旧实现的缺陷场景）');
+  ok(`listByKind 穿透 ${FILLER} 条历史：首尾同类事件完整返回，租户隔离、不混 kind，且不依赖固定窗口`);
 
   console.log(`[T2 smoke] 全部通过（${passed} 项）`);
 }

@@ -232,16 +232,22 @@ class EventQueue extends EventEmitter {
     const rows = getDb().sqlite
       .prepare('SELECT * FROM events WHERE session_id = ? AND tenant_id = ? ORDER BY seq ASC, id ASC LIMIT ?')
       .all(sessionId, tenantId, limit) as Array<Record<string, unknown>>;
-    return rows.map((r) => ({
-      session_id: String(r.session_id),
-      tenant_id: String(r.tenant_id),
-      seq: Number(r.seq),
-      kind: String(r.type) as EventKind,
-      actor: String(r.actor) as EventActor,
-      payload: JSON.parse(String(r.payload)),
-      at: String(r.at),
-      status: String(r.status) as StoredEvent['status'],
-    }));
+    return rows.map(toStoredEvent);
+  }
+
+  /**
+   * 按类型取该 session 的完整事件序列（强制 tenant 过滤，无固定窗口截断）。
+   * trigger 是 events 的所有者：调用方（如复核去重）只关心“有没有这类事件”，
+   * 不在本层做任何业务判断，也不允许调用方恢复裸 SQL 或靠 list 的大 limit 猜窗口。
+   */
+  listByKind(sessionId: string, tenantId: string, kind: EventKind): StoredEvent[] {
+    if (!sessionId || !tenantId) {
+      throw new Error('E_MISSING_FILTER: listByKind 必须同时指定 session_id 与 tenant_id');
+    }
+    const rows = getDb().sqlite
+      .prepare('SELECT * FROM events WHERE session_id = ? AND tenant_id = ? AND type = ? ORDER BY seq ASC, id ASC')
+      .all(sessionId, tenantId, kind) as Array<Record<string, unknown>>;
+    return rows.map(toStoredEvent);
   }
 
   private readStatus(event: DomainEvent): string | null {
@@ -272,6 +278,20 @@ const NEXT_BUSINESS_KIND: Partial<Record<EventKind, EventKind>> = {
 function stripProcessingResult(payload: Record<string, unknown>): Record<string, unknown> {
   const { _result: _ignored, ...input } = payload;
   return input;
+}
+
+/** 库行 → 事件协议：list/listByKind 共用，避免两处映射漂移 */
+function toStoredEvent(r: Record<string, unknown>): StoredEvent {
+  return {
+    session_id: String(r.session_id),
+    tenant_id: String(r.tenant_id),
+    seq: Number(r.seq),
+    kind: String(r.type) as EventKind,
+    actor: String(r.actor) as EventActor,
+    payload: JSON.parse(String(r.payload)),
+    at: String(r.at),
+    status: String(r.status) as StoredEvent['status'],
+  };
 }
 
 /** 处理占位键：tenant + session + seq 才能唯一标识一条事件 */
