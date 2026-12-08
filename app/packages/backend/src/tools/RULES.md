@@ -17,11 +17,13 @@
 - 跨分片只走消息总线 / 工具调用，禁止直接改别片内部状态。
 
 ## 4. 禁止事项
-- 禁止绕过 trace 直接调工具（统一走 traced() 包装）。
+- 禁止绕过 `invoke` 直接调 `tool.run`：trace 由 `invoke` 在结果确定后统一写**一条**记录（成功只有 ok:true，任何拒绝/失败只有 ok:false，且 error 以归类错误码开头）。唯一例外：`session_create` 的 trace 归属它新建的 session，由工具自身写一条。
 - 禁止写类工具无幂等判重（session_id + 目标路径）。
 - 禁止敏感信息进工具入参或产物。
 - 禁止跨租户读取：所有查询强制带 tenant_id。
 - 禁止命令执行 shell:true（pwsh 用 execa args 数组，T4 实现）。
+- 禁止静默截断：pwsh 超出输出上限必须抛已声明的 `E_OUTPUT_TOO_LARGE`。
+- 禁止把不支持的能力伪装成成功：CU 无 window/clipboard 时必须抛 `E_CU_OP_UNSUPPORTED`，不得回落 observe。
 
 ## 5. 契约校验
 所有入参出参必须符合 draft-07 schema（Ajv 编译校验），additionalProperties:false。

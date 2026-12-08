@@ -14,19 +14,26 @@ export const tool: ToolDefinition = {
   outputSchema: {
     $schema: 'http://json-schema.org/draft-07/schema#',
     type: 'object',
-    required: ['session_id', 'tenant_id', 'status'],
+    required: ['session_id', 'tenant_id', 'status', 'created_at', 'updated_at', 'checkpoint'],
     properties: {
       session_id: { type: 'string' },
       tenant_id: { type: 'string' },
-      status: { type: 'string' },
+      status: {
+        type: 'string',
+        enum: ['created', 'running', 'awaiting_review', 'delivered', 'failed'],
+      },
+      created_at: { type: 'string' },
+      updated_at: { type: 'string' },
+      checkpoint: { type: ['string', 'null'] },
     },
-    additionalProperties: true,
+    additionalProperties: false,
   },
   errors: [
     { code: 'E_TENANT_ID_INVALID', meaning: '租户 id 非法' },
     { code: 'E_DB_NOT_INITIALIZED', meaning: '数据库未初始化' },
   ],
-  retryable: true,
+  // 写类工具：建 session 有副作用，重试可能产生重复会话，必须由调用方决定是否重放。
+  retryable: false,
   run: async (input) => {
     const { tenant_id } = input as { tenant_id: string };
     const { dataRoot } = getDb();

@@ -22,6 +22,7 @@ export const tool: ToolDefinition<In, Out> = {
   outputSchema: GlobOutput,
   errors: [
     { code: 'E_ROOT_OUT_OF_SCOPE', meaning: '根目录不在允许范围' },
+    { code: 'E_PATH_OUT_OF_SCOPE', meaning: '根目录越出租户目录或模式匹配结果逃逸' },
     { code: 'E_BAD_PATTERN', meaning: 'glob 模式非法' },
   ],
   retryable: true,
@@ -37,13 +38,17 @@ export const tool: ToolDefinition<In, Out> = {
 
     // Node 22+ fs.glob：返回相对 cwd 的路径，用 cwd 限定根目录
     const iter = fs.glob(input.pattern, { cwd: root, withFileTypes: false });
-    for await (const entry of iter) {
-      const rel = String(entry);
-      const abs = path.resolve(root, rel);
-      // 防 glob 结果逃逸（如 ../ 模式）
-      try { await guardPath(abs, root); } catch { continue; }
-      if (matches.length >= maxResults) { truncated = true; break; }
-      matches.push(abs);
+    try {
+      for await (const entry of iter) {
+        const rel = String(entry);
+        const abs = path.resolve(root, rel);
+        // 防 glob 结果逃逸（如 ../ 模式）
+        try { await guardPath(abs, root); } catch { continue; }
+        if (matches.length >= maxResults) { truncated = true; break; }
+        matches.push(abs);
+      }
+    } catch (err) {
+      throw new Error(`E_BAD_PATTERN: ${err instanceof Error ? err.message : String(err)}`);
     }
     return { files: matches.sort(), truncated };
   },

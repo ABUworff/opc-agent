@@ -36,6 +36,8 @@ export const tool: ToolDefinition<In, Out> = {
     { code: 'E_PATH_OUT_OF_SCOPE', meaning: '路径不在允许目录内' },
     { code: 'E_EXISTS', meaning: 'create 模式下文件已存在' },
     { code: 'E_IDEMPOTENT_CONFLICT', meaning: '同 session+路径已写过不同内容' },
+    { code: 'E_ARTIFACT_USE_WRITE_ARTIFACT', meaning: '正式产物必须经 audit_check + write_artifact，禁止通用 write 绕过' },
+    { code: 'E_AUDIT_STORE_PROTECTED', meaning: '审核规则/记录/报告只能由审核分片写入，通用 write 仅可写 audit/staging' },
   ],
   retryable: false,
   run: async (input, ctx) => {

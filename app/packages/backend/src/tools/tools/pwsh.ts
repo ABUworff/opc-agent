@@ -52,8 +52,10 @@ export const tool: ToolDefinition<In, Out> = {
   outputSchema: PwshOutput,
   errors: [
     { code: 'E_COMMAND_NOT_ALLOWED', meaning: '命令不在白名单' },
+    { code: 'E_COMMAND_ARGS_NOT_ALLOWED', meaning: '参数形态未授权（禁止 -e/-Command/-File/exec 等任意执行入口）' },
     { code: 'E_TIMEOUT', meaning: '执行超时' },
-    { code: 'E_OUTPUT_TOO_LARGE', meaning: '输出超过上限' },
+    { code: 'E_OUTPUT_TOO_LARGE', meaning: '输出超过上限，显式失败且不返回被截断内容' },
+    { code: 'E_COMMAND_FAILED', meaning: '命令无法启动或执行失败（没有退出码）' },
   ],
   retryable: false,
   run: async (input) => {
@@ -67,39 +69,52 @@ export const tool: ToolDefinition<In, Out> = {
     const start = performance.now();
 
     try {
-      // shell:false 是 execa 默认，这里显式写出，防止未来误开 shell:true
+      // shell:false 是 execa 默认，这里显式写出，防止未来误开 shell:true。
+      // encoding:'buffer' 让 maxBuffer 按字节计数，与 maxOutputBytes 的语义一致。
       const result = await execa(command, input.args, {
         shell: false,
         timeout: timeoutMs,
         killDescendants: true,
         maxBuffer: maxOutputBytes,
+        encoding: 'buffer',
         windowsHide: true,
       });
       return {
-        stdout: truncate(result.stdout, maxOutputBytes),
-        stderr: truncate(result.stderr, maxOutputBytes),
+        stdout: decodeOutput(result.stdout, maxOutputBytes),
+        stderr: decodeOutput(result.stderr, maxOutputBytes),
         exitCode: result.exitCode ?? 0,
         durationMs: Math.round(performance.now() - start),
       };
     } catch (err) {
-      const e = err as { timedOut?: boolean; exitCode?: number; stdout?: string; stderr?: string; message?: string };
+      const e = err as {
+        timedOut?: boolean; isMaxBuffer?: boolean; exitCode?: number;
+        stdout?: string | Uint8Array; stderr?: string | Uint8Array; message?: string;
+      };
       if (e.timedOut) throw new Error('E_TIMEOUT: 命令执行超时');
+      // execa 触发 maxBuffer 时进程已终止、可能带 exitCode=0，必须先于退出码分支判断，
+      // 否则会被当成正常结果，把被截断的输出冒充成完整输出。
+      if (e.isMaxBuffer) {
+        throw new Error(`E_OUTPUT_TOO_LARGE: 输出超过上限 ${maxOutputBytes} 字节，已终止且不返回截断内容`);
+      }
       if (typeof e.exitCode === 'number') {
         // 非零退出是正常执行结果，返回结构化输出而非抛异常
         return {
-          stdout: truncate(e.stdout ?? '', maxOutputBytes),
-          stderr: truncate(e.stderr ?? '', maxOutputBytes),
+          stdout: decodeOutput(e.stdout, maxOutputBytes),
+          stderr: decodeOutput(e.stderr, maxOutputBytes),
           exitCode: e.exitCode,
           durationMs: Math.round(performance.now() - start),
         };
       }
-      throw new Error(`E_COMMAND_NOT_ALLOWED: ${e.message ?? '执行失败'}`);
+      throw new Error(`E_COMMAND_FAILED: ${e.message ?? '执行失败'}`);
     }
   },
 };
 
-function truncate(s: string, maxBytes: number): string {
-  const buf = Buffer.from(s, 'utf8');
-  if (buf.length <= maxBytes) return s;
-  return buf.subarray(0, maxBytes).toString('utf8');
+/** 解码命令输出；超限显式失败（绝不返回半截内容冒充完整输出） */
+function decodeOutput(value: string | Uint8Array | undefined, maxBytes: number): string {
+  const buf = typeof value === 'string' ? Buffer.from(value, 'utf8') : Buffer.from(value ?? []);
+  if (buf.length > maxBytes) {
+    throw new Error(`E_OUTPUT_TOO_LARGE: 输出 ${buf.length} 字节超过上限 ${maxBytes}，已拒绝返回截断内容`);
+  }
+  return buf.toString('utf8');
 }

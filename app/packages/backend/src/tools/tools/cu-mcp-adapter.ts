@@ -33,7 +33,7 @@ interface RpcResponse {
   error?: { code: number; message: string };
 }
 
-/** 从 relay-cu 的 9 个工具 op 映射到 MCP 工具名 */
+/** 从 relay-cu 的 9 个工具 op 映射到 MCP 工具名（relay 无 window/clipboard，不在此表内） */
 const OP_TO_TOOL: Record<string, string> = {
   observe: 'cu.observe',
   screenshot: 'cu.screenshot',
@@ -41,9 +41,6 @@ const OP_TO_TOOL: Record<string, string> = {
   type: 'cu.type',
   key: 'cu.key',
   drag: 'cu.drag',
-  // relay 还有 scroll/move/wait；我们的 CuInput enum 未含，先映射到最接近的
-  window: 'cu.observe',
-  clipboard: 'cu.observe',
 };
 
 /** 默认二进制路径：app/relay-2.0/target/debug/cu-server.exe */
@@ -147,7 +144,7 @@ export class CuMcpAdapter implements CuAdapter {
   async execute(req: CuRequest): Promise<CuResponse> {
     await this.ensureStarted();
     const tool = OP_TO_TOOL[req.op];
-    if (!tool) throw new Error(`E_CU_OP_UNSUPPORTED: ${req.op} 无对应 MCP 工具`);
+    if (!tool) throw new Error(`E_CU_OP_UNSUPPORTED: relay-cu 未提供 op=${req.op} 对应的 MCP 工具`);
 
     const args = this.buildArgs(req);
     const response = await this.request('tools/call', { name: tool, arguments: args });
@@ -155,7 +152,11 @@ export class CuMcpAdapter implements CuAdapter {
 
     const content = response.result?.content?.[0];
     if (!content?.text) throw new Error('E_CU_EMPTY_RESULT: cu-server 返回空内容');
-    if (response.result?.isError) throw new Error(`E_CU_TOOL: ${content.text}`);
+    if (response.result?.isError) {
+      // relay CU 的错误文本以 STALE_REF 开头；单独归类，便于调用方区分“快照过期”与一般失败。
+      if (/^\s*STALE_REF/.test(content.text)) throw new Error(`E_CU_STALE_REF: ${content.text}`);
+      throw new Error(`E_CU_TOOL: ${content.text}`);
+    }
 
     let parsed: Record<string, unknown>;
     try { parsed = JSON.parse(content.text) as Record<string, unknown>; }
@@ -180,7 +181,6 @@ export class CuMcpAdapter implements CuAdapter {
     switch (req.op) {
       case 'click':
       case 'drag':
-      case 'window':
         if (req.target) {
           // target 支持 ref（@s{n}:{index}）或坐标对象/字符串
           const t = this.parseTarget(req.target);

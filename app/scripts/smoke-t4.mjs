@@ -1,12 +1,16 @@
 /**
  * T4 验收（演习语义：数据可假，每环真实走一遍）
  * 前置：后端已启动（OPC_URL 可覆盖，默认 4317）
- * 覆盖：6 个基础工具 × 正向/失败/幂等(写类)/meta-test + 契约 + trace 串联 + 跨租户隔离
- * 硬规矩：禁 skip / 禁 xfail。
+ * 覆盖：6 个基础工具 × 正向/失败/幂等(写类) + 契约 + trace 串联 + trace 失败语义 +
+ *       错误归类（声明内错误码）+ pwsh 输出超限 + CU 不支持 op/StaleRef + 跨租户隔离 + meta-test
+ * 硬规矩：禁 skip / 禁 xfail（不允许“条件通过”，每个断言都必须无条件执行）。
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const BASE = process.env.OPC_URL ?? 'http://127.0.0.1:4317';
 const DATA_ROOT = path.resolve(process.env.OPC_DATA_DIR ?? path.join(process.cwd(), 'data'));
@@ -36,18 +40,161 @@ async function invoke(tool, input, sid) {
   });
 }
 
+/** 本 session 的 trace 视图（后端按 at,id 升序返回） */
+async function tracesOf(sid) {
+  const r = await req(`/api/traces?session_id=${sid}&tenant_id=${TENANT}&limit=500`);
+  assert.equal(r.status, 200);
+  return r.body.traces;
+}
+async function traceRows(sid, tool) {
+  return (await tracesOf(sid)).filter((t) => t.tool === tool);
+}
+async function traceCount(sid, tool) {
+  return (await traceRows(sid, tool)).length;
+}
+
+/**
+ * 失败调用必须“恰好”新增一条 ok:false trace：error 以归类错误码开头、output 为 null。
+ * 历史缺陷：拒绝路径零 trace；输出契约校验失败却留下 ok:true。
+ */
+async function expectFailTrace(sid, tool, code, beforeCount, label) {
+  const rows = await traceRows(sid, tool);
+  assert.equal(rows.length, beforeCount + 1,
+    `${label}：失败调用应恰好新增 1 条 ${tool} trace，实际新增 ${rows.length - beforeCount}`);
+  const rec = rows.at(-1);
+  assert.equal(rec.ok, false, `${label}：失败调用不得留下 ok:true trace`);
+  assert.equal(rec.output, null, `${label}：失败 trace 的 output 必须为 null`);
+  assert.ok(String(rec.error ?? '').startsWith(code),
+    `${label}：trace.error 应以 ${code} 开头，实际 ${rec.error}`);
+  ok(`${label}：唯一 ok:false trace（${code}）`);
+  return rec;
+}
+
+/**
+ * 进程内执行器 probe：输出契约/敏感输出/身份伪造/tool_search 注册表真值
+ * 只走真实 invoke + 真实 Ajv + 真实 SQLite trace；合成工具仅作为“实现缺陷探针”，
+ * 因为现行工具不应天然违反自己的输出契约。
+ */
+function runExecutorProbe() {
+  const appRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const probeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opc-t4-exec-probe-'));
+  const toUrl = (...segments) => pathToFileURL(path.join(appRoot, ...segments)).href;
+  const toolsDir = path.join(appRoot, 'packages/backend/src/tools');
+  const probeFile = path.join(probeDir, 'exec-probe.mjs');
+  const source = `
+const path = await import('node:path');
+const { initDb, closeDb } = await import(${JSON.stringify(toUrl('packages/backend/src/data/db.ts'))});
+const { loadTools, getTool } = await import(${JSON.stringify(toUrl('packages/backend/src/tools/registry.ts'))});
+const { invokeTool, invokeByName } = await import(${JSON.stringify(toUrl('packages/backend/src/tools/invoke.ts'))});
+const { queryTraces } = await import(${JSON.stringify(toUrl('packages/backend/src/trace/tracer.ts'))});
+
+const dataDir = process.env.OPC_PROBE_DATA_DIR;
+initDb(dataDir);
+await loadTools(${JSON.stringify(toolsDir)});
+
+const tenant = 'probe-tenant-' + Date.now();
+const sid = 'probe-session-' + Date.now();
+const opts = {
+  sessionId: sid, tenantId: tenant, tenantDir: path.join(dataDir, 'tenants', tenant),
+  shard: 'tools', maxRetries: 0, backoffMs: 0,
+};
+const schema = (required, properties) => ({
+  $schema: 'http://json-schema.org/draft-07/schema#',
+  type: 'object', required, properties, additionalProperties: false,
+});
+const base = {
+  shard: 'tools', tier: 'specific', description: 'executor probe',
+  inputSchema: schema([], {}),
+  errors: [{ code: 'E_PROBE', meaning: 'probe' }], retryable: false,
+};
+const result = {};
+
+result.registered = ['read', 'write', 'glob', 'grep', 'pwsh', 'cu', 'session_create', 'trace_write']
+  .filter((name) => getTool(name)?.name === name);
+
+// 1) 工具缺失
+const missing = await invokeByName('definitely_missing_tool', {}, opts);
+result.missing = missing.ok ? null : missing.error.code;
+
+// 2) 身份不一致（真实系统工具；HTTP 已不暴露，从内部调用路径验证）
+const sendTool = getTool('send_message');
+const forgedSession = await invokeTool(sendTool,
+  { session_id: 'forged-session', tenant_id: tenant, type: 'probe', payload: {} }, opts);
+const forgedTenant = await invokeTool(sendTool,
+  { session_id: sid, tenant_id: 'forged-tenant', type: 'probe', payload: {} }, opts);
+result.forgedSession = forgedSession.ok ? null : forgedSession.error.code;
+result.forgedTenant = forgedTenant.ok ? null : forgedTenant.error.code;
+
+// 3) 输出契约失败：探针工具返回不符合 outputSchema 的对象
+const badOutput = await invokeTool({
+  ...base, name: 'probe_bad_output',
+  outputSchema: schema(['value'], { value: { type: 'integer' } }),
+  run: async () => ({ unexpected: true }),
+}, {}, opts);
+result.badOutput = badOutput.ok ? null : badOutput.error.code;
+
+// 4) 敏感输出：非正文类工具回显手机号必须失败关闭，trace 不留原文
+const secret = await invokeTool({
+  ...base, name: 'probe_echo_secret',
+  outputSchema: schema(['content'], { content: { type: 'string' } }),
+  run: async () => ({ content: '13800138000' }),
+}, {}, opts);
+result.secretOutput = secret.ok ? null : secret.error.code;
+
+// 5) 成功路径
+const good = await invokeTool({
+  ...base, name: 'probe_ok',
+  outputSchema: schema(['value'], { value: { type: 'integer' } }),
+  run: async () => ({ value: 7 }),
+}, {}, opts);
+result.good = good.ok ? good.output.value : null;
+
+// 6) session_create：输出契约 + 写类不重试 + 走统一 invoke 可用 + 不重复 trace
+const sessionTool = getTool('session_create');
+result.sessionCreateSchema = {
+  additionalProperties: sessionTool.outputSchema.additionalProperties,
+  retryable: sessionTool.retryable,
+};
+const created = await invokeTool(sessionTool, { tenant_id: tenant }, { ...opts, sessionId: 'bootstrap' });
+result.sessionCreate = created.ok ? { ...created.output } : null;
+const rows = queryTraces(sid, tenant, 500);
+result.traces = rows.map((t) => ({
+  tool: t.tool, shard: t.shard, ok: t.ok, error: t.error, input: t.input, output: t.output,
+}));
+result.leak = JSON.stringify(rows).includes('13800138000');
+if (created.ok) {
+  result.sessionCreateOutcome = queryTraces(created.output.session_id, tenant, 50)
+    .filter((t) => t.tool === 'session_create').map((t) => ({ ok: t.ok, error: t.error }));
+}
+result.sessionCreateInvocations = queryTraces('bootstrap', tenant, 50)
+  .filter((t) => t.tool === 'session_create').length;
+
+closeDb();
+console.log('__PROBE__' + JSON.stringify(result));
+`;
+  fs.writeFileSync(probeFile, source, 'utf8');
+  const r = spawnSync(process.execPath, ['--import', 'tsx', probeFile], {
+    cwd: appRoot,
+    env: { ...process.env, OPC_PROBE_DATA_DIR: probeDir },
+    encoding: 'utf8',
+  });
+  const line = String(r.stdout ?? '').split(/\r?\n/).find((l) => l.startsWith('__PROBE__'));
+  fs.rmSync(probeDir, { recursive: true, force: true });
+  assert.equal(r.status, 0, `executor probe 进程失败（${r.status}）：${r.stderr || r.stdout}`);
+  assert.ok(line, `executor probe 未输出结果：${r.stdout}\n${r.stderr}`);
+  return JSON.parse(line.slice('__PROBE__'.length));
+}
+
 async function main() {
   console.log('[T4 smoke] 开始');
 
-  // 确认 6 个工具已注册（tool_search）
+  // 工具面：HTTP 只暴露 6 个外部基础工具（M5 收敛），内部工具必须被明确拒绝；
+  // 注册表真值不靠 HTTP 自证，由文末进程内 executor probe 直接读 registry 验证。
   const sid = await makeSession();
   const search = await invoke('tool_search', { keyword: '' }, sid);
-  assert.equal(search.status, 200);
-  const registered = search.body.output?.tools?.map((t) => t.name) ?? [];
-  for (const name of ['read', 'write', 'glob', 'grep', 'pwsh', 'cu']) {
-    assert.ok(registered.includes(name), `${name} 工具应已注册，实际 ${registered.join(',')}`);
-  }
-  ok(`6 个基础工具已注册：${registered.filter((n) => ['read','write','glob','grep','pwsh','cu'].includes(n)).join(' / ')}`);
+  assert.equal(search.status, 400, JSON.stringify(search.body));
+  assert.equal(search.body.error.code, 'E_TOOL_NOT_EXPOSED');
+  ok('HTTP 工具面：tool_search 不被外部入口暴露 → E_TOOL_NOT_EXPOSED');
 
   // ========== write ==========
   const testFile = path.join(DATA_ROOT, 'tenants', TENANT, 'tools', 'note.md');
@@ -63,11 +210,12 @@ async function main() {
   assert.equal(w2.body.output.idempotent, true, '同内容应命中幂等判重');
   ok('write 幂等：同 session+路径+内容 → 命中判重不重复写');
 
-  // write 幂等冲突：同路径不同内容 → E_IDEMPOTENT_CONFLICT
+  // write 幂等冲突：同路径不同内容 → E_IDEMPOTENT_CONFLICT（并留唯一 ok:false trace）
+  const beforeW3 = await traceCount(sid, 'write');
   const w3 = await invoke('write', { path: testFile, content: 'DIFFERENT', mode: 'overwrite' }, sid);
   assert.equal(w3.status, 400);
   assert.equal(w3.body.error.code, 'E_IDEMPOTENT_CONFLICT');
-  ok('write 幂等冲突：同路径不同内容 → E_IDEMPOTENT_CONFLICT');
+  await expectFailTrace(sid, 'write', 'E_IDEMPOTENT_CONFLICT', beforeW3, 'write 幂等冲突');
 
   // write create 已存在 → E_EXISTS（不同 session 避开幂等台账）
   const sid2 = await makeSession();
@@ -76,17 +224,35 @@ async function main() {
   assert.equal(w4.body.error.code, 'E_EXISTS');
   ok('write 失败：create 模式文件已存在 → E_EXISTS');
 
-  // write 契约失败：多余字段 → E_SCHEMA_INVALID
+  // write 契约失败：多余字段 → E_SCHEMA_INVALID（拒绝路径必须留唯一 ok:false trace）
+  const beforeW5 = await traceCount(sid, 'write');
   const w5 = await invoke('write', { path: testFile, content: 'x', injected: 'bad' }, sid);
   assert.equal(w5.status, 400);
   assert.equal(w5.body.error.code, 'E_SCHEMA_INVALID');
-  ok('write 契约失败：additionalProperties:false 拒绝多余字段');
+  await expectFailTrace(sid, 'write', 'E_SCHEMA_INVALID', beforeW5, 'write 入参契约拒绝');
 
   // write 路径逃逸：../../ 越界 → E_PATH_OUT_OF_SCOPE
   const w6 = await invoke('write', { path: path.join(DATA_ROOT, '..', 'escape.md'), content: 'x' }, sid);
   assert.equal(w6.status, 400);
-  assert.match(w6.body.error.code, /E_PATH_OUT_OF_SCOPE|E_TOOL_FAILED/);
-  ok('write 路径逃逸：../ 越界被拒');
+  assert.equal(w6.body.error.code, 'E_PATH_OUT_OF_SCOPE');
+  ok('write 路径逃逸：../ 越界被拒 → E_PATH_OUT_OF_SCOPE');
+
+  // 错误归类：实现里会抛的码必须在 errors 声明内，不能落进 E_TOOL_FAILED
+  const beforeArtifactGate = await traceCount(sid, 'write');
+  const w7 = await invoke('write', {
+    path: path.join(DATA_ROOT, 'tenants', TENANT, 'artifacts', 'bypass.md'), content: 'x',
+  }, sid);
+  assert.equal(w7.status, 400);
+  assert.equal(w7.body.error.code, 'E_ARTIFACT_USE_WRITE_ARTIFACT');
+  await expectFailTrace(sid, 'write', 'E_ARTIFACT_USE_WRITE_ARTIFACT', beforeArtifactGate, 'write 绕过正式产物门禁');
+
+  const beforeAuditStore = await traceCount(sid, 'write');
+  const w8 = await invoke('write', {
+    path: path.join(DATA_ROOT, 'tenants', TENANT, 'audit', 'rules.md'), content: 'x',
+  }, sid);
+  assert.equal(w8.status, 400);
+  assert.equal(w8.body.error.code, 'E_AUDIT_STORE_PROTECTED');
+  await expectFailTrace(sid, 'write', 'E_AUDIT_STORE_PROTECTED', beforeAuditStore, 'write 篡改审核存储');
 
   // ========== read ==========
   const r1 = await invoke('read', { path: testFile }, sid);
@@ -102,11 +268,18 @@ async function main() {
   ok('read 行范围：offset/limit/truncated 正确');
 
   // T5 起文件工具限定当前租户目录；用租户内不存在路径继续验证 E_NOT_FOUND，
-  // 租户外路径由专门的越界用例覆盖。
+  // 租户外路径由专门的越界用例覆盖。只读工具重试 2 次，最终也只留一条失败 trace。
+  const beforeR3 = await traceCount(sid, 'read');
   const r3 = await invoke('read', { path: path.join(DATA_ROOT, 'tenants', TENANT, 'not-exist.md') }, sid);
   assert.equal(r3.status, 400);
   assert.equal(r3.body.error.code, 'E_NOT_FOUND');
-  ok('read 失败：文件不存在 → E_NOT_FOUND');
+  await expectFailTrace(sid, 'read', 'E_NOT_FOUND', beforeR3, 'read 文件不存在');
+
+  // 错误归类：路径越界必须是声明内的 E_PATH_OUT_OF_SCOPE，而不是 E_TOOL_FAILED
+  const r4 = await invoke('read', { path: path.join(DATA_ROOT, '..', 'outside.md') }, sid);
+  assert.equal(r4.status, 400);
+  assert.equal(r4.body.error.code, 'E_PATH_OUT_OF_SCOPE');
+  ok('read 越界：租户目录外路径 → E_PATH_OUT_OF_SCOPE');
 
   // ========== glob ==========
   const g1 = await invoke('glob', { pattern: '**/*.md', root: path.join(DATA_ROOT, 'tenants', TENANT) }, sid);
@@ -122,6 +295,12 @@ async function main() {
   assert.equal(g2.body.output.truncated, true, '有 2+ 文件时 maxResults=1 应 truncated');
   ok('glob 结果上限：maxResults=1 且有多余结果 → truncated=true');
 
+  // 错误归类：根目录越出当前租户必须落声明的 E_PATH_OUT_OF_SCOPE
+  const g3 = await invoke('glob', { pattern: '**/*.md', root: DATA_ROOT }, sid);
+  assert.equal(g3.status, 400);
+  assert.equal(g3.body.error.code, 'E_PATH_OUT_OF_SCOPE');
+  ok('glob 越界：根目录在租户外 → E_PATH_OUT_OF_SCOPE');
+
   // ========== grep ==========
   const gr1 = await invoke('grep', { pattern: 'hello', root: path.join(DATA_ROOT, 'tenants', TENANT), glob: '*.md' }, sid);
   assert.equal(gr1.status, 200, JSON.stringify(gr1.body));
@@ -134,6 +313,11 @@ async function main() {
   assert.equal(gr2.body.error.code, 'E_BAD_REGEX');
   ok('grep 失败：非法正则 → E_BAD_REGEX');
 
+  const gr3 = await invoke('grep', { pattern: 'hello', root: DATA_ROOT }, sid);
+  assert.equal(gr3.status, 400);
+  assert.equal(gr3.body.error.code, 'E_PATH_OUT_OF_SCOPE');
+  ok('grep 越界：根目录在租户外 → E_PATH_OUT_OF_SCOPE');
+
   // ========== pwsh ==========
   const p1 = await invoke('pwsh', { command: 'node', args: ['--version'] }, sid);
   assert.equal(p1.status, 200, JSON.stringify(p1.body));
@@ -145,6 +329,21 @@ async function main() {
   assert.equal(p2.status, 400);
   assert.equal(p2.body.error.code, 'E_COMMAND_NOT_ALLOWED');
   ok('pwsh 失败：命令不在白名单 → E_COMMAND_NOT_ALLOWED');
+
+  // 参数级授权：白名单命令 + 任意执行参数必须被拒，且错误码在声明内
+  const p3 = await invoke('pwsh', { command: 'node', args: ['-e', 'process.exit(0)'] }, sid);
+  assert.equal(p3.status, 400);
+  assert.equal(p3.body.error.code, 'E_COMMAND_ARGS_NOT_ALLOWED');
+  ok('pwsh 参数授权：node -e 任意执行入口 → E_COMMAND_ARGS_NOT_ALLOWED');
+
+  // 输出上限：超过 maxOutputBytes 必须显式失败，不允许把截断内容当完整输出
+  const beforeLimit = await traceCount(sid, 'pwsh');
+  const p4 = await invoke('pwsh', { command: 'node', args: ['--version'], maxOutputBytes: 4 }, sid);
+  assert.equal(p4.status, 400, JSON.stringify(p4.body));
+  assert.equal(p4.body.error.code, 'E_OUTPUT_TOO_LARGE');
+  assert.equal(p4.body.output, null, '输出超限不得返回被截断内容');
+  assert.equal(JSON.stringify(p4.body).includes(p1.body.output.stdout.trim()), false, '失败响应不得夹带命令输出');
+  await expectFailTrace(sid, 'pwsh', 'E_OUTPUT_TOO_LARGE', beforeLimit, 'pwsh 输出超限');
 
   // ========== cu（真实 relay-cu MCP stdio；MemoryBackend 假桌面）==========
   const c1 = await invoke('cu', { op: 'observe' }, sid);
@@ -169,26 +368,32 @@ async function main() {
   assert.equal(cwBad.body.error.code, 'E_WINDOW_MISMATCH');
   ok('cu 窗口围栏：不匹配 → E_WINDOW_MISMATCH');
 
-  // 点击真实元素（用当前快照的 ref，避免 StaleRef）
-  const c2 = await invoke('cu', { op: 'click', target: `@${snapId}:1` }, sid);
-  // 注意：cw/cwBad 的 observe 会推进快照，这里 ref 可能过期——这是 relay 的设计语义，
-  // 用坐标点击规避快照依赖，验证副作用 op 真实可达。
-  if (c2.status !== 200) {
-    const c2b = await invoke('cu', { op: 'click', target: '100,200' }, sid);
-    assert.equal(c2b.status, 200, JSON.stringify(c2b.body));
-    ok('cu 真实 MCP：click 坐标点击成功（ref 因快照推进过期，符合 StaleRef 设计）');
-  } else {
-    ok('cu 真实 MCP：click ref 点击成功');
-  }
+  // ref 点击必须真实可用：用“刚刚 observe 出的当前快照 ref”，不再用过期后降级坐标的条件通过
+  const refObs = await invoke('cu', { op: 'observe' }, sid);
+  assert.equal(refObs.status, 200, JSON.stringify(refObs.body));
+  const refSnap = refObs.body.output.result.snapshotId;
+  const clickRef = await invoke('cu', { op: 'click', target: `@${refSnap}:1` }, sid);
+  assert.equal(clickRef.status, 200, JSON.stringify(clickRef.body));
+  const advancedSnap = clickRef.body.output.result.snapshotId;
+  assert.notEqual(advancedSnap, refSnap, '点击动作应产生新快照');
+  ok(`cu ref 点击：@${refSnap}:1 成功 → 新快照 ${advancedSnap}`);
 
-  // StaleRef：故意用最老的快照 ref，应被 relay CU 拒绝
-  const stale = await invoke('cu', { op: 'click', target: '@s0:1' }, sid);
-  if (stale.status === 400) {
-    assert.match(stale.body.error.message ?? '', /STALE_REF|E_CU_TOOL/);
-    ok('cu StaleRef：过期快照 ref 被 relay CU 拒绝');
-  } else {
-    // 若 s0 恰好仍有效（快照未推进到 s1 以上），跳过此断言不计入
-    ok('cu StaleRef：快照 ref 校验可用（当前快照仍有效）');
+  // StaleRef 无条件用例：快照推进后旧 ref 必定被拒，且归到声明的 E_CU_STALE_REF
+  const beforeStale = await traceCount(sid, 'cu');
+  const stale = await invoke('cu', { op: 'click', target: `@${refSnap}:1` }, sid);
+  assert.equal(stale.status, 400, JSON.stringify(stale.body));
+  assert.equal(stale.body.error.code, 'E_CU_STALE_REF');
+  assert.match(stale.body.error.message ?? '', /STALE_REF/);
+  await expectFailTrace(sid, 'cu', 'E_CU_STALE_REF', beforeStale, 'cu StaleRef');
+
+  // relay-cu 没有 window/clipboard：必须显式失败，不能映射成 observe 冒充成功
+  for (const op of ['window', 'clipboard']) {
+    const beforeUnsupported = await traceCount(sid, 'cu');
+    const unsupported = await invoke('cu', { op }, sid);
+    assert.equal(unsupported.status, 400, JSON.stringify(unsupported.body));
+    assert.equal(unsupported.body.error.code, 'E_CU_OP_UNSUPPORTED');
+    assert.equal(unsupported.body.output, null, `${op} 不得返回 observe 式假成功结果`);
+    await expectFailTrace(sid, 'cu', 'E_CU_OP_UNSUPPORTED', beforeUnsupported, `cu 不支持 op=${op}`);
   }
 
   const c3 = await invoke('cu', { op: 'screenshot', windowMismatch: true }, sid);
@@ -196,13 +401,79 @@ async function main() {
   assert.equal(c3.body.error.code, 'E_SCHEMA_INVALID');
   ok('cu 契约：additionalProperties:false 拒绝未知字段');
 
-  // ========== trace 串联 ==========
-  const traces = await req(`/api/traces?session_id=${sid}&tenant_id=${TENANT}&limit=200`);
-  assert.equal(traces.status, 200);
-  const t4traces = traces.body.traces.filter((t) => t.shard === 'tools');
-  assert.ok(t4traces.length >= 15, `工具 trace 应 ≥15 条，实际 ${t4traces.length}`);
+  // ========== trace 串联 + 失败语义 ==========
+  const traces = await tracesOf(sid);
+  const t4traces = traces.filter((t) => t.shard === 'tools');
+  assert.ok(t4traces.length >= 20, `工具 trace 应 ≥20 条，实际 ${t4traces.length}`);
   assert.ok(t4traces.every((t) => t.session_id === sid && t.tenant_id === TENANT));
   ok(`trace 串联：${t4traces.length} 条 tools trace，session/tenant 齐全`);
+
+  for (const t of traces) {
+    if (t.ok) {
+      assert.equal(t.error, null, `ok:true trace 不得带 error（${t.tool}: ${t.error}）`);
+    } else {
+      assert.ok(String(t.error ?? '').length > 0, `ok:false trace 必须带 error（${t.tool}）`);
+      assert.match(String(t.error), /^E_[A-Z0-9_]+/, `ok:false trace 的 error 必须以归类错误码开头（${t.tool}: ${t.error}）`);
+    }
+  }
+  ok('trace 语义自洽：ok:true 无 error，ok:false 均以归类错误码开头');
+
+  // ========== 执行器 probe：输出契约 / 敏感输出 / 身份一致性 / 注册表真值 ==========
+  const probe = runExecutorProbe();
+  for (const name of ['read', 'write', 'glob', 'grep', 'pwsh', 'cu', 'session_create', 'trace_write']) {
+    assert.ok(probe.registered.includes(name), `${name} 应在注册表中，实际 ${probe.registered.join(',')}`);
+  }
+  ok(`注册表真值：${probe.registered.join(' / ')}`);
+
+  const probeRows = (tool) => probe.traces.filter((t) => t.tool === tool);
+
+  assert.equal(probe.missing, 'E_TOOL_MISSING');
+  const missingTraces = probeRows('definitely_missing_tool');
+  assert.equal(missingTraces.length, 1, '工具缺失也必须留且只留一条 trace');
+  assert.equal(missingTraces[0].ok, false);
+  assert.ok(String(missingTraces[0].error).startsWith('E_TOOL_MISSING'));
+  ok('执行器 trace：工具缺失 → 唯一 ok:false trace（E_TOOL_MISSING）');
+
+  assert.equal(probe.forgedSession, 'E_SESSION_MISMATCH');
+  assert.equal(probe.forgedTenant, 'E_TENANT_MISMATCH');
+  const sendTraces = probeRows('send_message');
+  assert.equal(sendTraces.length, 2, `身份不一致应各留一条 trace，实际 ${sendTraces.length}`);
+  assert.ok(sendTraces.every((t) => t.ok === false));
+  assert.ok(sendTraces.some((t) => String(t.error).startsWith('E_SESSION_MISMATCH')));
+  assert.ok(sendTraces.some((t) => String(t.error).startsWith('E_TENANT_MISMATCH')));
+  ok('执行器 trace：伪造 session/tenant → 两条各自归类的 ok:false trace');
+
+  assert.equal(probe.badOutput, 'E_OUTPUT_SCHEMA_INVALID');
+  const badOutputTraces = probeRows('probe_bad_output');
+  assert.equal(badOutputTraces.length, 1, '输出契约失败只能留一条 trace');
+  assert.equal(badOutputTraces[0].ok, false, '输出契约失败不得留下 ok:true trace');
+  assert.equal(badOutputTraces[0].output, null);
+  assert.ok(String(badOutputTraces[0].error).startsWith('E_OUTPUT_SCHEMA_INVALID'));
+  ok('执行器 trace：输出契约失败 → 唯一 ok:false trace（不再误留 ok:true）');
+
+  assert.equal(probe.secretOutput, 'E_SENSITIVE_OUTPUT_BLOCKED');
+  const secretTraces = probeRows('probe_echo_secret');
+  assert.equal(secretTraces.length, 1);
+  assert.equal(secretTraces[0].ok, false);
+  assert.equal(probe.leak, false, 'trace 不得保存敏感原文');
+  ok('执行器 trace：敏感输出被阻断，且 trace/SQLite 不含原文');
+
+  assert.equal(probe.good, 7);
+  const goodTraces = probeRows('probe_ok');
+  assert.equal(goodTraces.length, 1);
+  assert.equal(goodTraces[0].ok, true);
+  assert.equal(goodTraces[0].error, null);
+  ok('执行器 trace：成功路径只留一条 ok:true');
+
+  assert.equal(probe.sessionCreateSchema.additionalProperties, false, 'session_create 输出必须 additionalProperties:false');
+  assert.equal(probe.sessionCreateSchema.retryable, false, 'session_create 是写类，retryable 必须 false');
+  assert.ok(probe.sessionCreate, 'session_create 经统一 invoke 应成功');
+  assert.deepEqual(Object.keys(probe.sessionCreate).sort(),
+    ['checkpoint', 'created_at', 'session_id', 'status', 'tenant_id', 'updated_at']);
+  assert.equal(probe.sessionCreateInvocations, 0, 'invoke 不得为 session_create 重复写 trace（工具自写）');
+  assert.equal(probe.sessionCreateOutcome.length, 1, '新 session 应恰好一条 session_create trace');
+  assert.equal(probe.sessionCreateOutcome[0].ok, true);
+  ok('session_create：输出契约收紧 + 写类不重试 + 一次调用一条 trace');
 
   // ========== 跨租户隔离 ==========
   const otherTenant = TENANT + '-other';
@@ -221,7 +492,7 @@ async function main() {
   try { assert.equal(1, 2, 'meta-test 探针'); } catch { probeThrew = true; }
   assert.equal(probeThrew, true, 'meta-test 失败：断言被绕过（探针未抛错）');
   // 同时确认本轮所有 ok() 计数与已打印项一致（无静默跳过）
-  assert.ok(passed >= 20, `meta-test：实际执行项 ${passed} < 预期 20，可能有跳过`);
+  assert.ok(passed >= 40, `meta-test：实际执行项 ${passed} < 预期 40，可能有跳过`);
   ok('meta-test：断言探针有效 + 全部用例真实执行');
 
   console.log(`[T4 smoke] 全部通过（${passed} 项）`);

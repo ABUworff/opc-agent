@@ -1,11 +1,12 @@
 /**
  * cu 工具（工具清单 §4.7）——副作用类，retryable=false
  * 权限四级（disabled/readonly/manual/auto）+ 急停 + 前台窗口围栏。
- * 真实执行器可插拔（见 cu-adapter.ts）；默认 mock，等 Rust CU 仓库评估后替换。
+ * 执行器可插拔（见 cu-adapter.ts）：默认 mock；启动时若 relay-cu 二进制可用则接真实 MCP stdio。
+ * relay-cu 没有 window/clipboard 能力，这两个 op 在任何 adapter 上都显式失败。
  */
 import type { ToolDefinition } from '@opc-agent/shared';
 import { CuInput, CuOutput } from '@opc-agent/shared';
-import { getCuAdapter, type CuPermission, type CuOp } from './cu-adapter.js';
+import { assertCuOpSupported, getCuAdapter, type CuPermission, type CuOp } from './cu-adapter.js';
 
 interface In {
   op: CuOp;
@@ -24,7 +25,7 @@ interface Out {
 }
 
 /** 只读 op 集合：readonly 权限下仅允许这些 */
-const READONLY_OPS = new Set<CuOp>(['observe', 'screenshot', 'window']);
+const READONLY_OPS = new Set<CuOp>(['observe', 'screenshot']);
 const VALID_PERMISSIONS = new Set<CuPermission>(['disabled', 'readonly', 'manual', 'auto']);
 
 /** 本次会话默认权限（manual）；生产可从环境变量/策略覆盖 */
@@ -48,7 +49,17 @@ export const tool: ToolDefinition<In, Out> = {
   errors: [
     { code: 'E_WINDOW_MISMATCH', meaning: '前台窗口与围栏不符' },
     { code: 'E_STOPPED', meaning: 'CU 已急停' },
-    { code: 'E_PERMISSION_DENIED', meaning: '权限不足' },
+    { code: 'E_PERMISSION_DENIED', meaning: '权限不足或权限级别非法' },
+    { code: 'E_CU_OP_UNSUPPORTED', meaning: 'relay-cu 未提供该操作（window/clipboard 等），显式失败' },
+    { code: 'E_CU_SPAWN', meaning: 'cu-server 无法启动或 stdio 不可用' },
+    { code: 'E_CU_INIT', meaning: 'MCP initialize/tools-list 握手失败' },
+    { code: 'E_CU_EXIT', meaning: 'cu-server 进程意外退出' },
+    { code: 'E_CU_NOT_STARTED', meaning: 'cu-server 子进程尚未就绪' },
+    { code: 'E_CU_TIMEOUT', meaning: 'CU 操作超时' },
+    { code: 'E_CU_RPC', meaning: 'CU JSON-RPC 返回错误' },
+    { code: 'E_CU_EMPTY_RESULT', meaning: 'cu-server 返回空内容' },
+    { code: 'E_CU_TOOL', meaning: 'CU 工具执行失败' },
+    { code: 'E_CU_STALE_REF', meaning: '元素 ref 属于过期快照（StaleRef）' },
   ],
   retryable: false,
   run: async (input) => {
@@ -57,13 +68,15 @@ export const tool: ToolDefinition<In, Out> = {
 
     // 1. 急停优先
     if (adapter.isStopped()) throw new Error('E_STOPPED: CU 已急停，需显式恢复');
-    // 2. 权限四级
+    // 2. 能力校验：relay-cu 没有 window/clipboard，必须显式失败，不能落回 observe 冒充成功
+    assertCuOpSupported(input.op);
+    // 3. 权限四级
     if (permission === 'disabled') throw new Error('E_PERMISSION_DENIED: CU 已禁用');
     if (permission === 'readonly' && !READONLY_OPS.has(input.op)) {
       throw new Error(`E_PERMISSION_DENIED: readonly 权限不允许 op=${input.op}`);
     }
 
-    // 3. 执行：写类 op（manual/auto）需要批准；这里由 adapter 层落实审批语义。
+    // 4. 执行：写类 op（manual/auto）需要批准；这里由 adapter 层落实审批语义。
     //    窗口围栏不再预先 observe——那会推进快照、让 op 的旧 ref 全部 StaleRef。
     //    改为执行后用结果里的窗口校验（relay Observation 的 elements[role=window]）。
     const response = await adapter.execute({
