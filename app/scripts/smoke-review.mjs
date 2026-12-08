@@ -33,6 +33,13 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const appRoot = path.resolve(here, '..');
 const node = process.execPath;
 const DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'opc-review-'));
+const tempDirs = [DATA_DIR];
+const cleanupTempDirs = () => {
+  for (const dir of tempDirs) {
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
+};
+const { startStubServer } = await import('./stub-openai-server.mjs');
 const RUN = Date.now();
 const T = `review-smoke-${RUN}`;
 const T_OTHER = `review-smoke-other-${RUN}`;
@@ -85,7 +92,7 @@ async function waitHealth(base, child, logRef, timeoutMs = 60_000) {
   throw new Error(`等待健康检查超时：\n${logRef.text.slice(-4000)}`);
 }
 
-async function startBackend(port) {
+async function startBackend(port, extraEnv = {}, dataDir = DATA_DIR) {
   const logRef = { text: '' };
   const child = spawn(node, ['--import', 'tsx', path.join(appRoot, 'packages/backend/src/index.ts')], {
     cwd: appRoot,
@@ -93,8 +100,9 @@ async function startBackend(port) {
       ...process.env,
       OPC_PORT: String(port),
       OPC_HOST: '127.0.0.1',
-      OPC_DATA_DIR: DATA_DIR,
-      OPC_CU_BINARY: path.join(DATA_DIR, 'no-cu-here'),
+      OPC_DATA_DIR: dataDir,
+      OPC_CU_BINARY: path.join(dataDir, 'no-cu-here'),
+      ...extraEnv,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
@@ -120,14 +128,14 @@ async function stopBackend(srv) {
 /** 停后端 → 改库模拟崩溃窗口 → 重启同一端口。mutate 在独立连接里同步执行。 */
 async function crashThenRestart(ctx, mutate) {
   await stopBackend(ctx.srv);
-  const db = new Database(path.join(DATA_DIR, 'opc-agent.db'));
+  const db = new Database(path.join(ctx.dataDir, 'opc-agent.db'));
   try {
     db.pragma('busy_timeout = 5000');
     mutate(db);
   } finally {
     db.close();
   }
-  ctx.srv = await startBackend(ctx.srv.port);
+  ctx.srv = await startBackend(ctx.srv.port, ctx.env ?? {}, ctx.dataDir);
   ctx.base = ctx.srv.base;
 }
 
@@ -211,7 +219,7 @@ function originalError(event) {
 
 async function main() {
   console.log(`[M9 smoke] 开始 dataRoot=${DATA_DIR}`);
-  const ctx = { srv: await startBackend(await freePort()), base: null };
+  const ctx = { srv: await startBackend(await freePort()), base: null, dataDir: DATA_DIR, env: {} };
   ctx.base = ctx.srv.base;
 
   // ---------- 1. 基线：五环不变 + item_key 同源 ----------
@@ -464,8 +472,128 @@ async function main() {
     assert.deepEqual(requested[0].payload.reviews.map((r) => r.item_key).sort(), batch.map((r) => r.item_key).sort());
   });
 
+  // ---------- 9. 同批同内容不同路径：绑定唯一性 + 崩溃重放 + fail-closed ----------
+  await scenario('同批同内容不同路径：按 path+hash+派活唯一绑定、独立复核；崩溃重放恢复；0/多候选 fail-closed', async () => {
+    const stub = await startStubServer();
+    const modelDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opc-review-model-'));
+    tempDirs.push(modelDataDir);
+    const modelEnv = {
+      OPC_MODEL_BASE_URL: stub.base_url,
+      OPC_MODEL_API_KEY: 'test-key',
+      OPC_MODEL_NAME: 'stub-model',
+      OPC_MODEL_CONTENT_EGRESS_ACK: '1',
+      OPC_MODEL_MAX_RETRIES: '0',
+    };
+    const modelCtx = {
+      srv: await startBackend(await freePort(), modelEnv, modelDataDir),
+      base: null, dataDir: modelDataDir, env: modelEnv,
+    };
+    modelCtx.base = modelCtx.srv.base;
+    try {
+      const chain = await runChain(modelCtx.base);
+      const planReady = chain.evs.find((e) => e.kind === 'marketing.plan_ready');
+      const plan = planReady.payload.plan;
+      const planPath = planReady.payload.plan_path;
+      const tasks = [2, 5].map((taskIndex) => ({
+        task_index: taskIndex, type: 'write_content', title: `交付物 ${taskIndex}`, spec: '按方案产出内容',
+        layout: { items_per_file: 1, format: 'md' },
+      }));
+      const injected = await req(modelCtx.base, '/api/events', {
+        method: 'POST',
+        body: JSON.stringify({
+          tenant_id: T, session_id: chain.sid, kind: 'secretary.dispatched', actor: 'system',
+          payload: { tasks, plan, plan_path: planPath },
+        }),
+      });
+      assert.equal(injected.status, 201, JSON.stringify(injected.body));
+      const dispatchSeq = injected.body.seq;
+      const evs = await events(modelCtx.base, chain.sid);
+      const ready = evs.filter((e) => e.kind === 'dev.artifact_ready').at(-1);
+      assert.equal(ready.status, 'processed', `同批同内容复核创建失败：${originalError(ready)}`);
+      const reviewSeq = ready.seq;
+      const data = await reviews(modelCtx.base, chain.sid);
+      const batch = data.reviews.filter((r) => r.item_key.startsWith(`seq${dispatchSeq}-`));
+      assert.equal(batch.length, 2, JSON.stringify(data.reviews.map((r) => r.item_key)));
+      assert.deepEqual(batch.map((r) => r.item_key).sort(), [`seq${dispatchSeq}-task2-v1`, `seq${dispatchSeq}-task5-v1`]);
+      assert.equal(new Set(batch.map((r) => r.content_sha256)).size, 1, '桩模型应让同批产物内容相同');
+      assert.notEqual(batch[0].artifact_path, batch[1].artifact_path, '同批产物路径必须不同');
+      for (const review of batch) assertReviewBoundToDevCheckpoint(review, data.checkpoints);
+      const reviewBytes = new Map(batch.map((r) => [r.item_key, fs.readFileSync(r.review_path)]));
+
+      // 崩溃重放：两条记录/复核 checkpoint/review.requested 丢失，dev 事件回到 pending
+      await crashThenRestart(modelCtx, (db) => {
+        for (const review of batch) {
+          db.prepare('DELETE FROM reviews WHERE session_id=? AND tenant_id=? AND item_key=?').run(chain.sid, T, review.item_key);
+          db.prepare("DELETE FROM workflow_checkpoints WHERE session_id=? AND tenant_id=? AND step='review' AND item_key=?").run(chain.sid, T, review.item_key);
+        }
+        const requestedRows = db.prepare("SELECT id, payload FROM events WHERE session_id=? AND tenant_id=? AND type='review.requested'").all(chain.sid, T);
+        for (const row of requestedRows) {
+          let payload = {};
+          try { payload = JSON.parse(row.payload); } catch { /* ignore corrupt row */ }
+          if (Number(payload.dispatch_seq) === reviewSeq) db.prepare('DELETE FROM events WHERE id=?').run(row.id);
+        }
+        db.prepare("UPDATE events SET status='pending' WHERE session_id=? AND tenant_id=? AND seq=?").run(chain.sid, T, reviewSeq);
+      });
+      const resumed = await resume(modelCtx.base, chain.sid);
+      assert.equal(resumed.status, 200, JSON.stringify(resumed.body));
+      const evsAfter = await events(modelCtx.base, chain.sid);
+      const readyAfter = evsAfter.find((e) => e.seq === reviewSeq);
+      assert.equal(readyAfter.status, 'processed', originalError(readyAfter));
+      const after = await reviews(modelCtx.base, chain.sid);
+      const recovered = after.reviews.filter((r) => r.item_key.startsWith(`seq${dispatchSeq}-`));
+      assert.deepEqual(recovered.map((r) => r.item_key).sort(), batch.map((r) => r.item_key).sort());
+      for (const review of recovered) {
+        assert.equal(review.content_sha256, batch.find((b) => b.item_key === review.item_key).content_sha256);
+        assert.ok(fs.readFileSync(review.review_path).equals(reviewBytes.get(review.item_key)), '重放不得改写复核文件');
+      }
+      assert.equal(evsAfter.filter((e) => e.kind === 'review.requested' && e.payload.dispatch_seq === reviewSeq).length, 1);
+
+      // 0 候选：路径合法但本 session 没有该产物的 dev 写入证据
+      const ghostPath = path.join(path.dirname(batch[0].artifact_path), 'artifact-ghost-task9.md');
+      fs.copyFileSync(batch[0].artifact_path, ghostPath);
+      const ghost = await req(modelCtx.base, '/api/events', {
+        method: 'POST',
+        body: JSON.stringify({
+          tenant_id: T, session_id: chain.sid, kind: 'dev.artifact_ready', actor: 'system',
+          payload: {
+            manifest: {
+              session_id: chain.sid, tenant_id: T, task_index: 1, created_at: new Date().toISOString(),
+              files: [{ path: ghostPath, type: 'write_content', bytes: fs.statSync(ghostPath).size }],
+            },
+          },
+        }),
+      });
+      assert.equal(ghost.status, 201, JSON.stringify(ghost.body));
+      const ghostEvent = (await events(modelCtx.base, chain.sid)).filter((e) => e.kind === 'dev.artifact_ready').at(-1);
+      assert.equal(ghostEvent.status, 'failed', '无 dev 写入证据的产物必须失败');
+      assert.match(originalError(ghostEvent), /E_REVIEW_ITEM_KEY_UNBOUND/);
+      assert.equal((await reviews(modelCtx.base, chain.sid)).reviews.length, after.reviews.length, '0 候选不得新增复核记录');
+
+      // 多候选：再插一条同路径同内容、不同 item_key 的 dev checkpoint → 必须 fail-closed
+      await crashThenRestart(modelCtx, (db) => {
+        const source = db.prepare("SELECT detail FROM workflow_checkpoints WHERE session_id=? AND tenant_id=? AND step='dev' AND item_key=?")
+          .get(chain.sid, T, batch[0].item_key);
+        assert.ok(source, '需要一条 dev 写入 checkpoint 作为复制源');
+        db.prepare(`INSERT INTO workflow_checkpoints (session_id, tenant_id, step, item_key, status, content_sha256, detail, at)
+          SELECT session_id, tenant_id, step, ?, status, content_sha256, detail, at FROM workflow_checkpoints
+          WHERE session_id=? AND tenant_id=? AND step='dev' AND item_key=?`)
+          .run(`seq${dispatchSeq}-task8-v1`, chain.sid, T, batch[0].item_key);
+        db.prepare("UPDATE events SET status='pending' WHERE session_id=? AND tenant_id=? AND seq=?").run(chain.sid, T, reviewSeq);
+      });
+      const ambiguousResume = await resume(modelCtx.base, chain.sid);
+      assert.equal(ambiguousResume.status, 200, JSON.stringify(ambiguousResume.body));
+      const ambiguousEvent = (await events(modelCtx.base, chain.sid)).find((e) => e.seq === reviewSeq);
+      assert.equal(ambiguousEvent.status, 'failed', '多候选必须失败');
+      assert.match(originalError(ambiguousEvent), /E_REVIEW_ITEM_KEY_AMBIGUOUS/);
+      assert.equal((await reviews(modelCtx.base, chain.sid)).reviews.length, after.reviews.length, '多候选不得新增/覆盖复核记录');
+    } finally {
+      await stopBackend(modelCtx.srv);
+      await stub.close();
+    }
+  });
+
   await stopBackend(ctx.srv);
-  fs.rmSync(DATA_DIR, { recursive: true, force: true });
+  cleanupTempDirs();
   if (failures.length) {
     console.error(`[M9 smoke] 失败 ${failures.length} 项，通过 ${passed} 项：${failures.map((f) => f.name).join(' | ')}`);
     process.exit(1);
@@ -475,6 +603,6 @@ async function main() {
 
 main().catch(async (err) => {
   console.error('[M9 smoke] 运行失败:', err);
-  try { fs.rmSync(DATA_DIR, { recursive: true, force: true }); } catch { /* ignore */ }
+  cleanupTempDirs();
   process.exit(1);
 });

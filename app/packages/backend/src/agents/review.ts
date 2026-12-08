@@ -16,7 +16,7 @@ import type { DomainEvent, ArtifactManifest } from '@opc-agent/shared';
 import { tenantReviewDir, tenantArtifactsDir } from '@opc-agent/shared';
 import { getDb } from '../data/db.js';
 import { guardPath } from '../tools/tools/guard.js';
-import { writeCheckpointDetailed, getCheckpoint } from '../session/checkpoint.js';
+import { writeCheckpointDetailed, getCheckpoint, listCheckpoints } from '../session/checkpoint.js';
 import { updateStatus } from '../session/session.js';
 import { eventQueue } from '../trigger/queue.js';
 import { writeTrace } from '../trace/tracer.js';
@@ -73,14 +73,10 @@ export async function createReviewPackage(
     const content = await fs.readFile(artifactPath);
     const hash = crypto.createHash('sha256').update(content).digest('hex');
 
-    // item_key 不复用复核事件 seq：dev/audit 用派活 seq + task_index，
-    // 这里按内容哈希回查本 session 的 dev 写入 checkpoint，保证三处同源。
-    const itemKey = findDevItemKey(event.session_id, event.tenant_id, event.seq, hash);
-    if (!itemKey) {
-      throw new Error(
-        `E_REVIEW_ITEM_KEY_UNBOUND: 产物 ${path.basename(artifactPath)} 没有本 session 的 dev 写入 checkpoint，禁止绑定`,
-      );
-    }
+    // item_key 不复用复核事件 seq：dev/audit 用派活 seq + task_index。
+    // 绑定必须同时匹配「realpath 后的产物路径 + 内容哈希 + 正确派活关系」，
+    // 否则同批同内容的不同 task 会被误绑到同一个 key。
+    const itemKey = await findDevItemKey(event.session_id, event.tenant_id, event.seq, artifactPath, hash);
     if (seenItemKeys.has(itemKey)) {
       throw new Error(`E_REVIEW_ITEM_KEY_DUPLICATE: 同一次复核出现重复 item_key ${itemKey}`);
     }
@@ -248,38 +244,56 @@ export function listReviewRows(sessionId: string, tenantId: string): ReviewRecor
 }
 
 /**
- * 按内容哈希回查本 session 最近一次派活的 dev 写入 checkpoint。
+ * 按「realpath 后的产物路径 + 内容哈希 + 正确派活关系」回查本 session 的 dev 写入 checkpoint。
  * checkpoint 的 item_key 形如 seq<dispatch_seq>-task<task_index>-v1；
  * 只接受派活 seq 早于本次复核事件的记录，避免把别的派活/别的 session 绑进来。
+ * 候选必须恰好一个：0 个（没有 dev 写入证据）或 >1 个（同路径同内容出现多个 key）都 fail-closed。
  */
-function findDevItemKey(sessionId: string, tenantId: string, reviewSeq: number, contentHash: string): string | null {
-  const rows = getDb().sqlite.prepare(`
-    SELECT item_key FROM workflow_checkpoints
-    WHERE session_id=? AND tenant_id=? AND step='dev' AND status='written' AND content_sha256=?
-  `).all(sessionId, tenantId, contentHash) as Array<{ item_key: string }>;
-  let best: { itemKey: string; dispatchSeq: number } | null = null;
-  for (const row of rows) {
-    const match = /^seq(\d+)-task\d+-v1$/.exec(row.item_key);
-    if (!match) continue;
-    const dispatchSeq = Number(match[1]);
-    if (dispatchSeq >= reviewSeq) continue;
-    if (!best || dispatchSeq > best.dispatchSeq) best = { itemKey: row.item_key, dispatchSeq };
+async function findDevItemKey(
+  sessionId: string,
+  tenantId: string,
+  reviewSeq: number,
+  artifactPath: string,
+  contentHash: string,
+): Promise<string> {
+  const candidates: string[] = [];
+  for (const checkpoint of listCheckpoints(sessionId, tenantId)) {
+    if (checkpoint.step !== 'dev' || checkpoint.status !== 'written') continue;
+    if (checkpoint.content_sha256 !== contentHash) continue;
+    const match = /^seq(\d+)-task\d+-v1$/.exec(checkpoint.item_key);
+    if (!match || Number(match[1]) >= reviewSeq) continue;
+    const detailPath = checkpoint.detail?.path;
+    if (typeof detailPath !== 'string') continue;
+    const realDetailPath = await fs.realpath(detailPath).catch(() => null);
+    if (!realDetailPath || !samePath(realDetailPath, artifactPath)) continue;
+    candidates.push(checkpoint.item_key);
   }
-  return best?.itemKey ?? null;
+  if (candidates.length === 0) {
+    throw new Error(
+      `E_REVIEW_ITEM_KEY_UNBOUND: 产物 ${path.basename(artifactPath)} 没有本 session 的 dev 写入 checkpoint，禁止绑定`,
+    );
+  }
+  if (candidates.length > 1) {
+    throw new Error(
+      `E_REVIEW_ITEM_KEY_AMBIGUOUS: 产物 ${path.basename(artifactPath)} 命中多个 dev 写入 checkpoint（${candidates.join(', ')}），禁止绑定`,
+    );
+  }
+  return candidates[0]!;
+}
+
+/** Windows 路径大小写不敏感；两侧都来自 guardPath/realpath，语义上应完全一致。 */
+function samePath(a: string, b: string): boolean {
+  const left = path.resolve(a);
+  const right = path.resolve(b);
+  return process.platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right;
 }
 
 /** review.requested 按派活 seq 去重：崩溃重放不得重复投递。 */
 function hasReviewRequested(sessionId: string, tenantId: string, dispatchSeq: number): boolean {
-  const rows = getDb().sqlite.prepare(`
-    SELECT payload FROM events WHERE session_id=? AND tenant_id=? AND type='review.requested'
-  `).all(sessionId, tenantId) as Array<{ payload: string }>;
-  return rows.some((row) => {
-    try {
-      const payload = JSON.parse(row.payload) as { dispatch_seq?: unknown };
-      return Number(payload.dispatch_seq) === dispatchSeq;
-    } catch {
-      return false;
-    }
+  return eventQueue.list(sessionId, tenantId, 10_000).some((event) => {
+    if (event.kind !== 'review.requested') return false;
+    const payload = event.payload as { dispatch_seq?: unknown };
+    return Number(payload?.dispatch_seq) === dispatchSeq;
   });
 }
 
