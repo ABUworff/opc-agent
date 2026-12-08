@@ -1,0 +1,54 @@
+version: "3.8"
+
+services:
+  # ONLYOFFICE 文档编辑引擎（WOPI client，负责浏览器里的编辑器 UI）
+  documentserver:
+    image: onlyoffice/documentserver:9.4
+    container_name: relay-onlyoffice
+    restart: unless-stopped
+    ports:
+      - "9980:80"
+    environment:
+      - JWT_ENABLED=true
+      - JWT_SECRET=${JWT_SECRET:?请设置 JWT_SECRET}
+      - WOPI_ENABLED=true
+      # 允许 WOPI host 回调（10.0+ 必须显式声明主机名/IP）
+      - IP_FILTER_RULES=allow wopi-gateway;allow 127.0.0.1;allow 172.17.0.0/16;deny all
+      - ALLOW_PRIVATE_IP_ADDRESS=true
+    volumes:
+      - ds-data:/var/www/onlyoffice/Data
+      - ds-logs:/var/log/onlyoffice
+    networks:
+      - relay-net
+
+  # relay-office WOPI 网关（Rust，负责文件存储/锁/版本/四类能力）
+  wopi-gateway:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.gateway
+    container_name: relay-wopi-gateway
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      - WOPI_PORT=8080
+      - WOPI_ROOT=/data/docs
+      - WOPI_PROOF_KEY=${WOPI_PROOF_KEY:?请设置 WOPI_PROOF_KEY}
+      - WOPI_PUBLIC_URL=http://localhost:8080
+      # 仅本地调试：显式承认不安全才关闭 X-WOPI-Proof 校验（网关默认开启校验并会 warn）。
+      # 生产删掉这一行；access_token 始终按 file id 签名校验，与此开关无关。
+      - WOPI_ALLOW_INSECURE=1
+    volumes:
+      - ./docs:/data/docs
+    depends_on:
+      - documentserver
+    networks:
+      - relay-net
+
+volumes:
+  ds-data:
+  ds-logs:
+
+networks:
+  relay-net:
+    driver: bridge

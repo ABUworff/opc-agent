@@ -1,0 +1,7 @@
+# 构建工具链固定为 stable（Windows 上是 MSVC host）。
+# 背景：2026-11-28 这台机器的 rustup 默认被切到 x86_64-pc-windows-gnu，
+# 导致 cargo 在 raw-dylib 依赖（windows-sys）上找 dlltool 失败，全量构建直接挂。
+# 仓库里钉住 toolchain，别让机器级 default 再影响可复现构建。
+[toolchain]
+channel = "stable"
+profile = "minimal"

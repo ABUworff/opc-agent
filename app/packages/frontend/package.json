@@ -1,0 +1,26 @@
+{
+  "name": "@opc-agent/frontend",
+  "version": "0.2.0",
+  "private": true,
+  "author": "opc-agent",
+  "description": "OPC 一人公司员工工作台",
+  "main": "./.vite/build/main.cjs",
+  "scripts": {
+    "dev": "node ../../scripts/build-frontend.mjs --launch",
+    "build": "node ../../scripts/build-frontend.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@opc-agent/shared": "0.2.0"
+  },
+  "devDependencies": {
+    "@electron-forge/cli": "8.0.1",
+    "@electron-forge/maker-squirrel": "8.0.1",
+    "@electron-forge/maker-zip": "8.0.1",
+    "@electron-forge/plugin-vite": "8.0.1",
+    "electron": "45.2.2",
+    "electron-vite": "6.0.0",
+    "typescript": "5.9.3",
+    "vite": "6.4.6"
+  }
+}

@@ -1,0 +1,12 @@
+/target
+**/target
+web/node_modules
+web/dist
+web/dev-dist
+*.db
+/artifacts
+artifacts/
+*.log
+*.db-wal
+*.db-shm
+.DS_Store

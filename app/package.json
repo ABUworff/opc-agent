@@ -1,0 +1,40 @@
+{
+  "name": "opc-agent",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "workspaces": [
+    "packages/shared",
+    "packages/backend",
+    "packages/frontend"
+  ],
+  "scripts": {
+    "build": "npm run build -w @opc-agent/shared && npm run build -w @opc-agent/backend",
+    "dev": "node scripts/dev.mjs",
+    "dev:backend": "node --import tsx packages/backend/src/index.ts",
+    "dev:frontend": "npm run dev -w @opc-agent/frontend",
+    "start": "node scripts/start.mjs",
+    "pack:backend-exe": "node scripts/build-backend-exe.mjs",
+    "verify:backend-exe": "node scripts/verify-packaged-backend.mjs",
+    "inject": "node scripts/inject.mjs",
+    "smoke": "node --import tsx scripts/smoke.mjs",
+    "smoke:t1": "node --import tsx scripts/smoke.mjs",
+    "smoke:t2": "node scripts/smoke-t2.mjs",
+    "smoke:t3": "node scripts/smoke-t3.mjs",
+    "smoke:t4": "node scripts/smoke-t4.mjs",
+    "smoke:t5": "node scripts/smoke-t5.mjs",
+    "smoke:t6": "node scripts/smoke-t6.mjs",
+    "smoke:t7": "node scripts/smoke-t7.mjs",
+    "smoke:t8": "node scripts/smoke-t8.mjs",
+    "smoke:t9": "node scripts/smoke-t9.mjs",
+    "smoke:all": "node --import tsx scripts/smoke.mjs && node scripts/smoke-t2.mjs && node scripts/smoke-t3.mjs && node scripts/smoke-t4.mjs && node scripts/smoke-t5.mjs && node scripts/smoke-t6.mjs && node scripts/smoke-t7.mjs && node scripts/smoke-t8.mjs && node scripts/smoke-t9.mjs",
+    "typecheck": "tsc -p packages/shared/tsconfig.json --noEmit && tsc -p packages/backend/tsconfig.json --noEmit"
+  },
+  "devDependencies": {
+    "@yao-pkg/pkg": "6.26.3",
+    "esbuild": "0.28.2"
+  }
+}

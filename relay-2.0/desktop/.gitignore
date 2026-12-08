@@ -1,0 +1,11 @@
+node_modules/
+out/
+dist/
+release/
+release-r*/
+.smoke-userdata/
+.smoke-out/
+.screenshots/
+.verify/
+*.log
+*.tsbuildinfo

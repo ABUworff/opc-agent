@@ -1,0 +1,130 @@
+{
+  "name": "relay",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Relay · 接力 2.0 — 人机共享工具所有权的桌面工作台（1.0 前端 + Rust 三链路后端）",
+  "main": "out/main/index.js",
+  "author": "Relay",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ABUworff/relay-2.0.git"
+  },
+  "scripts": {
+    "dev": "electron-vite dev",
+    "start": "electron-vite preview",
+    "build": "electron-vite build",
+    "postinstall": "electron-builder install-app-deps",
+    "rebuild": "electron-rebuild -f -w better-sqlite3",
+    "selftest": "npm run build && cross-env RELAY_SELFTEST=1 electron out/main/index.js",
+    "conformance": "npm run build && cross-env RELAY_CONFORMANCE=1 electron out/main/index.js",
+    "smoke": "npm run build && cross-env RELAY_SMOKE=1 electron out/main/index.js",
+    "dist": "npm run build && electron-builder --win nsis portable --x64",
+    "dist:dir": "npm run build && electron-builder --win dir --x64",
+    "shortcut": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/desktop-shortcut.ps1"
+  },
+  "dependencies": {
+    "better-sqlite3": "11.10.0",
+    "docx": "9.1.1",
+    "ffmpeg-static": "^5.3.0",
+    "jszip": "^3.10.2",
+    "node-html-parser": "6.1.13",
+    "playwright-core": "^1.65.1",
+    "zod": "3.23.8"
+  },
+  "devDependencies": {
+    "@electron/rebuild": "3.7.1",
+    "@types/better-sqlite3": "7.6.12",
+    "@types/react": "18.3.12",
+    "@types/react-dom": "18.3.1",
+    "@vitejs/plugin-react": "4.3.3",
+    "cross-env": "7.0.3",
+    "electron": "30.5.1",
+    "electron-builder": "25.1.8",
+    "electron-vite": "2.3.0",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "typescript": "5.6.3",
+    "vite": "5.4.10"
+  },
+  "build": {
+    "appId": "com.relay.workbench",
+    "productName": "Relay",
+    "publish": null,
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "out/**/*",
+      "package.json",
+      "build/icon.png",
+      "THIRD-PARTY-NOTICES.md",
+      "build/licenses/**"
+    ],
+    "asarUnpack": [
+      "**/node_modules/better-sqlite3/build/Release/better_sqlite3.node",
+      "**/node_modules/ffmpeg-static/ffmpeg.exe",
+      "out/main/mcp-stdio.js",
+      "out/main/chunks/**"
+    ],
+    "extraResources": [
+      {
+        "from": "../target/release",
+        "to": "bin",
+        "filter": [
+          "relay.exe",
+          "context-server.exe",
+          "office-server.exe",
+          "cu-server.exe",
+          "wopi-gateway.exe"
+        ]
+      },
+      {
+        "from": "../web/dist",
+        "to": "web"
+      },
+      {
+        "from": "THIRD-PARTY-NOTICES.md",
+        "to": "."
+      },
+      {
+        "from": "build/licenses",
+        "to": "licenses"
+      }
+    ],
+    "win": {
+      "icon": "build/icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Relay",
+      "include": "build/installer.nsh",
+      "artifactName": "Relay-Setup-${version}.exe"
+    },
+    "portable": {
+      "artifactName": "Relay-${version}-portable.exe"
+    },
+    "asar": {
+      "smartUnpack": false
+    }
+  },
+  "copyright": "Copyright © 2026 Relay",
+  "companyName": "Relay"
+}

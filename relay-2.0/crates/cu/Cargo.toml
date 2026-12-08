@@ -1,0 +1,29 @@
+[package]
+name = "relay-cu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+relay-shared = { workspace = true }
+relay-mcp = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+base64 = { workspace = true }
+computer-use-rs = { version = "0.3", optional = true }
+
+[features]
+default = []
+# 真桌面后端；无头测试使用 MemoryBackend，不需要该 feature。
+native = ["computer-use-rs"]
+
+[dev-dependencies]
+tempfile = "3"
+
+[[bin]]
+name = "cu-server"
+path = "src/bin/cu-server.rs"
