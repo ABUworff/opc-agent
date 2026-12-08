@@ -1,8 +1,20 @@
 import { SessionCreateToolInput } from '@opc-agent/shared';
-import type { ToolDefinition } from '@opc-agent/shared';
+import type { ToolContext, ToolDefinition } from '@opc-agent/shared';
 import { createSession } from '../../session/session.js';
 import { ensureTenant } from '../../data/tenant.js';
 import { getDb } from '../../data/db.js';
+import { writeTrace } from '../../trace/tracer.js';
+
+const ERRORS = [
+  { code: 'E_TENANT_ID_INVALID', meaning: '租户 id 非法' },
+  { code: 'E_DB_NOT_INITIALIZED', meaning: '数据库未初始化' },
+];
+
+/** legacy 直调（未经 invoke）时自写失败 trace 也必须带可归类错误码 */
+function legacyErrorText(message: string): string {
+  const code = ERRORS.find((e) => message.includes(e.code))?.code ?? 'E_TOOL_FAILED';
+  return message.startsWith(code) ? message : `${code}: ${message}`;
+}
 
 export const tool: ToolDefinition = {
   name: 'session_create',
@@ -27,17 +39,50 @@ export const tool: ToolDefinition = {
     },
     additionalProperties: false,
   },
-  errors: [
-    { code: 'E_TENANT_ID_INVALID', meaning: '租户 id 非法' },
-    { code: 'E_DB_NOT_INITIALIZED', meaning: '数据库未初始化' },
-  ],
+  errors: ERRORS,
   // 写类工具：建 session 有副作用，重试可能产生重复会话，必须由调用方决定是否重放。
   retryable: false,
-  // trace 由 invoke 统一写（成功挂到新 session_id，执行前失败挂调用上下文），本工具不自行落 trace。
-  run: async (input) => {
+  // trace 归属：经 invoke 调用时由 invoke 写唯一最终 trace（挂到新建 session_id）；
+  // 仅 legacy 直接 tool.run（ctx 无 managedByInvoke）时由本工具自写一条，保 T1 旧 API 契约。
+  run: async (input, ctx) => {
     const { tenant_id } = input as { tenant_id: string };
     const { dataRoot } = getDb();
-    ensureTenant(dataRoot, tenant_id);
-    return createSession(tenant_id);
+    const managed = (ctx as ToolContext & { managedByInvoke?: boolean }).managedByInvoke === true;
+    const start = performance.now();
+    try {
+      ensureTenant(dataRoot, tenant_id);
+      const session = createSession(tenant_id);
+      if (!managed) {
+        writeTrace({
+          session_id: session.session_id,
+          tenant_id,
+          shard: 'system',
+          tool: 'session_create',
+          tier: 'system',
+          input,
+          output: { session_id: session.session_id },
+          latency_ms: Math.round(performance.now() - start),
+          ok: true,
+        });
+      }
+      return session;
+    } catch (err) {
+      if (!managed) {
+        const message = err instanceof Error ? err.message : String(err);
+        writeTrace({
+          session_id: 'bootstrap',
+          tenant_id,
+          shard: 'system',
+          tool: 'session_create',
+          tier: 'system',
+          input,
+          output: null,
+          error: legacyErrorText(message),
+          latency_ms: Math.round(performance.now() - start),
+          ok: false,
+        });
+      }
+      throw err;
+    }
   },
 };

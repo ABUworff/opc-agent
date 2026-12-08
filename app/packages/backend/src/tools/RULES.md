@@ -17,7 +17,8 @@
 - 跨分片只走消息总线 / 工具调用，禁止直接改别片内部状态。
 
 ## 4. 禁止事项
-- 禁止绕过 `invoke` 直接调 `tool.run`：trace 由 `invoke` 在敏感扫描 + 输出契约校验后统一写**一条**记录（成功只有 ok:true，任何拒绝/失败只有 ok:false，且 error 以归类错误码开头）。工具自身不得再写 trace；输出带 session_id 的工具（session_create）由 invoke 把 trace 挂到该 session。
+- 禁止绕过 `invoke` 直接调 `tool.run`：trace 由 `invoke` 在敏感扫描 + 输出契约校验后统一写**一条**记录（成功只有 ok:true，任何拒绝/失败只有 ok:false，且 error 以归类错误码开头）。输出带 session_id 的工具（session_create）由 invoke 把 trace 挂到该 session。
+- 工具不得自写 trace；唯一例外是 legacy 兼容路径：未带 `ctx.managedByInvoke=true` 的直接 `tool.run`，由工具自写恰好一条（失败 error 同样带归类码）。
 - 禁止写类工具无幂等判重（session_id + 目标路径）。
 - 禁止敏感信息进工具入参或产物。
 - 禁止跨租户读取：所有查询强制带 tenant_id。

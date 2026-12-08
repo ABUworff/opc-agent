@@ -200,6 +200,34 @@ result.bootstrapInvalidTraces = queryTraces('bootstrap', INVALID_TENANT, 50)
   .filter((t) => t.tool === 'session_create')
   .map((t) => ({ ok: t.ok, error: t.error }));
 
+// 6d) legacy 兼容路径：旧 API 直接 tool.run（ctx 无 managedByInvoke）只自写一条 trace
+const LEGACY_TENANT = tenant + '-legacy';
+const legacyCtx = {
+  sessionId: 'bootstrap', tenantId: LEGACY_TENANT,
+  tenantDir: path.join(dataDir, 'tenants', LEGACY_TENANT), emit: () => {},
+};
+const legacySession = await sessionTool.run({ tenant_id: LEGACY_TENANT }, legacyCtx);
+result.legacy = { session_id: legacySession.session_id };
+result.legacyOutcome = queryTraces(legacySession.session_id, LEGACY_TENANT, 50)
+  .filter((t) => t.tool === 'session_create')
+  .map((t) => ({ ok: t.ok, error: t.error, session_id: t.session_id }));
+result.legacyBootstrap = queryTraces('bootstrap', LEGACY_TENANT, 50)
+  .filter((t) => t.tool === 'session_create').length;
+
+// 6e) legacy 失败：自写失败 trace 也必须带可归类错误码
+const LEGACY_BAD = 'bad legacy!';
+let legacyThrown = null;
+try {
+  await sessionTool.run({ tenant_id: LEGACY_BAD }, {
+    sessionId: 'bootstrap', tenantId: LEGACY_BAD,
+    tenantDir: path.join(dataDir, 'tenants', LEGACY_BAD), emit: () => {},
+  });
+} catch (err) { legacyThrown = err instanceof Error ? err.message : String(err); }
+result.legacyThrown = legacyThrown;
+result.legacyFailure = queryTraces('bootstrap', LEGACY_BAD, 50)
+  .filter((t) => t.tool === 'session_create')
+  .map((t) => ({ ok: t.ok, error: t.error }));
+
 // 执行前失败挂调用上下文（bootstrap）；成功挂新 session；两者不重复
 result.bootstrapSessionTraces = queryTraces('bootstrap', tenant, 100)
   .filter((t) => t.tool === 'session_create')
@@ -545,6 +573,20 @@ async function main() {
   assert.equal(probe.sessionCreateLeak, false, 'session_create trace 不得含敏感原文');
   ok('session_create trace 语义：执行前失败挂 bootstrap 且带归类码，成功挂新 session，无重复无原文');
 
+  // legacy 兼容：旧 API 直接 tool.run（ctx 无 managedByInvoke）仍自写恰好一条 trace
+  assert.equal(probe.legacyOutcome.length, 1, 'legacy 成功应恰好一条 session_create trace');
+  assert.equal(probe.legacyOutcome[0].ok, true);
+  assert.equal(probe.legacyOutcome[0].session_id, probe.legacy.session_id);
+  assert.equal(probe.legacyBootstrap, 0, 'legacy 成功不应再写 bootstrap trace');
+  ok('session_create legacy 兼容：直接 tool.run 自写一条成功 trace（旧 API 的 T1 契约保留）');
+
+  assert.match(String(probe.legacyThrown), /^E_TENANT_ID_INVALID/, 'legacy 失败应抛出声明内错误码');
+  assert.equal(probe.legacyFailure.length, 1, 'legacy 失败应恰好一条 trace');
+  assert.equal(probe.legacyFailure[0].ok, false);
+  assert.ok(String(probe.legacyFailure[0].error).startsWith('E_TENANT_ID_INVALID'),
+    'legacy 失败 trace 的 error 必须以归类错误码开头');
+  ok('session_create legacy 失败：自写 trace 带可归类 E_* 码');
+
   // ========== 跨租户隔离 ==========
   const otherTenant = TENANT + '-other';
   const cross = await req('/api/tools/invoke', {
@@ -562,7 +604,7 @@ async function main() {
   try { assert.equal(1, 2, 'meta-test 探针'); } catch { probeThrew = true; }
   assert.equal(probeThrew, true, 'meta-test 失败：断言被绕过（探针未抛错）');
   // 同时确认本轮所有 ok() 计数与已打印项一致（无静默跳过）
-  assert.ok(passed >= 44, `meta-test：实际执行项 ${passed} < 预期 44，可能有跳过`);
+  assert.ok(passed >= 46, `meta-test：实际执行项 ${passed} < 预期 46，可能有跳过`);
   ok('meta-test：断言探针有效 + 全部用例真实执行');
 
   console.log(`[T4 smoke] 全部通过（${passed} 项）`);

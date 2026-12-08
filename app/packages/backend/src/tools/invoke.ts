@@ -152,12 +152,15 @@ export async function invokeTool<I, O>(
     });
   }
 
-  const ctx: ToolContext & { internalAgent?: string } = {
+  const ctx: ToolContext & { internalAgent?: string; managedByInvoke?: boolean } = {
     sessionId: opts.sessionId,
     tenantId: opts.tenantId,
     tenantDir: opts.tenantDir,
     internalAgent: opts.internalAgent,
     emit: opts.emit ?? (() => {}),
+    // 内部标记：由统一执行器发起的调用。工具据此避免自写 trace（trace 全部由本层写），
+    // 仅当外部仍直接 tool.run（legacy 兼容路径）时才由工具自写一条。
+    managedByInvoke: true,
   };
 
   // 系统工具的输入里也带 session/tenant：必须与已鉴权调用上下文一致，
