@@ -2,16 +2,21 @@
  * T7 人工复核投递与决定。
  * 批准只代表“可由用户手动发布”，绝不调用平台/不自动 deliver。
  * 复核记录与文件均强制 session + tenant；决定必须带理由（批准也可留空模板，但打回必填）。
+ *
+ * M9：复核包创建必须可重放。
+ * - 文件 → 记录 → checkpoint → review.requested 每一步都可能中断，重放要能从任一状态恢复，
+ *   同内容文件/记录复用而不是报冲突；review.requested 按派活去重，全链最多一条。
+ * - 已批准/打回的复核重放不得回退 checkpoint/session 状态，也不得重复投递。
+ * - item_key 以 dev 写入 checkpoint 为准（派活 seq + task_index），dev/audit/review 同源。
  */
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import type { DomainEvent } from '@opc-agent/shared';
-import { tenantReviewDir } from '@opc-agent/shared';
-import { getDb, tx } from '../data/db.js';
+import type { DomainEvent, ArtifactManifest } from '@opc-agent/shared';
+import { tenantReviewDir, tenantArtifactsDir } from '@opc-agent/shared';
+import { getDb } from '../data/db.js';
 import { guardPath } from '../tools/tools/guard.js';
-import { tenantDir } from '@opc-agent/shared';
-import { writeCheckpointDetailed } from '../session/checkpoint.js';
+import { writeCheckpointDetailed, getCheckpoint } from '../session/checkpoint.js';
 import { updateStatus } from '../session/session.js';
 import { eventQueue } from '../trigger/queue.js';
 import { writeTrace } from '../trace/tracer.js';
@@ -31,79 +36,135 @@ export interface ReviewRecord {
   updated_at: string;
 }
 
+/** 这些状态表示人工已决定，重放不得回退到 review_requested。 */
+const DECIDED_STATUSES = new Set(['approved', 'rejected', 'delivered']);
+
 export async function createReviewPackage(
   event: DomainEvent,
-  manifestFiles: Array<{ path: string; type: string; bytes: number }>,
+  manifest: ArtifactManifest,
   auditHash: string,
 ): Promise<ReviewRecord[]> {
-  const records: ReviewRecord[] = [];
-  const reviewDir = tenantReviewDir(getDb().dataRoot, event.tenant_id, event.session_id);
+  const { dataRoot } = getDb();
+  if (manifest.session_id !== event.session_id || manifest.tenant_id !== event.tenant_id) {
+    throw new Error('E_REVIEW_MANIFEST_SCOPE: 产物 manifest 不属于当前 session/tenant，禁止跨 session 复核');
+  }
+  if (!Array.isArray(manifest.files) || manifest.files.length === 0) {
+    throw new Error('E_REVIEW_MANIFEST_INVALID: 复核包缺少产物文件清单');
+  }
+
+  const reviewDir = tenantReviewDir(dataRoot, event.tenant_id, event.session_id);
+  const artifactsDir = tenantArtifactsDir(dataRoot, event.tenant_id, event.session_id);
   await fs.mkdir(reviewDir, { recursive: true });
 
-  for (let i = 0; i < manifestFiles.length; i++) {
-    const file = manifestFiles[i]!;
-    const artifactPath = await guardPath(file.path, tenantDir(getDb().dataRoot, event.tenant_id));
+  const records: ReviewRecord[] = [];
+  const seenItemKeys = new Set<string>();
+  let recoveredRecords = 0;
+
+  for (const file of manifest.files) {
+    if (!file || typeof file.path !== 'string' || !file.path) {
+      throw new Error('E_REVIEW_ARTIFACT_INVALID: manifest.files 缺少合法 path');
+    }
+    // 正式产物只能位于本 session 的 artifacts 目录；guardPath 含 realpath 防符号链接逃逸。
+    const artifactPath = await guardPath(file.path, artifactsDir);
+    const stat = await fs.stat(artifactPath).catch(() => null);
+    if (!stat?.isFile()) {
+      throw new Error(`E_REVIEW_ARTIFACT_MISSING: 产物不存在或不是文件 ${artifactPath}`);
+    }
     const content = await fs.readFile(artifactPath);
     const hash = crypto.createHash('sha256').update(content).digest('hex');
-    const itemKey = `seq${event.seq}-task${i + 1}-v1`;
+
+    // item_key 不复用复核事件 seq：dev/audit 用派活 seq + task_index，
+    // 这里按内容哈希回查本 session 的 dev 写入 checkpoint，保证三处同源。
+    const itemKey = findDevItemKey(event.session_id, event.tenant_id, event.seq, hash);
+    if (!itemKey) {
+      throw new Error(
+        `E_REVIEW_ITEM_KEY_UNBOUND: 产物 ${path.basename(artifactPath)} 没有本 session 的 dev 写入 checkpoint，禁止绑定`,
+      );
+    }
+    if (seenItemKeys.has(itemKey)) {
+      throw new Error(`E_REVIEW_ITEM_KEY_DUPLICATE: 同一次复核出现重复 item_key ${itemKey}`);
+    }
+    seenItemKeys.add(itemKey);
+
     const base = path.basename(artifactPath).replace(/\.(md|txt)$/i, '');
     const reviewPath = path.join(reviewDir, `${base}.review.md`);
-    const reviewBody = [
-      `# 待人工复核 · ${base}`,
-      '',
-      '> 批准仅表示可由你手动复制发布；系统不会自动发布。',
-      `> 审核结论哈希：${auditHash}`,
-      `> 产物 SHA-256：${hash}`,
-      '',
-      '## 产物正文（只读副本）',
-      '',
-      content.toString('utf8'),
-      '',
-    ].join('\n');
-    // wx：同版本重复投递不覆盖已经可能被用户批注的复核文件。
-    await fs.writeFile(reviewPath, reviewBody, { encoding: 'utf8', flag: 'wx' }).catch(async (err) => {
-      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
-      const prior = await readReviewByItem(event.session_id, event.tenant_id, itemKey);
-      if (!prior || prior.content_sha256 !== hash) throw new Error('E_REVIEW_CONFLICT: 同名复核文件已存在且内容不同');
-    });
+    const reviewBody = buildReviewBody(base, auditHash, hash, content);
 
-    const now = new Date().toISOString();
-    const db = getDb().sqlite;
-    tx(() => {
-      db.prepare(`
+    let record = await readReviewByItem(event.session_id, event.tenant_id, itemKey);
+    if (record && record.content_sha256 !== hash) {
+      throw new Error('E_REVIEW_CONFLICT: 同名复核记录已存在且内容不同');
+    }
+    if (await fileExists(reviewPath)) {
+      // 文件可能来自“写完文件、记录未落”的中断；同内容就复用，绝不覆盖用户批注。
+      await assertReviewFileMatches(reviewPath, hash);
+    } else {
+      await fs.writeFile(reviewPath, reviewBody, { encoding: 'utf8', flag: 'wx' }).catch(async (err) => {
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+        await assertReviewFileMatches(reviewPath, hash);
+      });
+    }
+
+    if (!record) {
+      const now = new Date().toISOString();
+      getDb().sqlite.prepare(`
         INSERT INTO reviews (session_id, tenant_id, item_key, artifact_path, review_path,
           content_sha256, status, reviewer_reason, version, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, 'pending', NULL, 1, ?, ?)
         ON CONFLICT(session_id, tenant_id, item_key, version) DO NOTHING
       `).run(event.session_id, event.tenant_id, itemKey, artifactPath, reviewPath, hash, now, now);
-    });
-    const record = await readReviewByItem(event.session_id, event.tenant_id, itemKey);
+      recoveredRecords++;
+    }
+    record = await readReviewByItem(event.session_id, event.tenant_id, itemKey);
     if (!record) throw new Error('E_REVIEW_CREATE_FAILED');
+    if (record.content_sha256 !== hash) {
+      throw new Error('E_REVIEW_CONFLICT: 复核记录内容哈希与产物不一致');
+    }
+
+    // 已批准/打回后重放只复用记录，禁止写回 review_requested（会触发 checkpoint 回退）。
+    const priorCheckpoint = getCheckpoint(event.session_id, event.tenant_id, 'review', itemKey);
+    if (!priorCheckpoint || !DECIDED_STATUSES.has(priorCheckpoint.status)) {
+      writeCheckpointDetailed(event.session_id, event.tenant_id, {
+        step: 'review', item_key: itemKey, status: 'review_requested', content_sha256: hash,
+        detail: { review_path: reviewPath, artifact_path: artifactPath },
+      });
+    }
     records.push(record);
-    writeCheckpointDetailed(event.session_id, event.tenant_id, {
-      step: 'review', item_key: itemKey, status: 'review_requested', content_sha256: hash,
-      detail: { review_path: reviewPath, artifact_path: artifactPath },
-    });
   }
 
-  updateStatus(event.session_id, event.tenant_id, 'awaiting_review');
-  await eventQueue.enqueue({
-    tenant_id: event.tenant_id, session_id: event.session_id,
-    kind: 'review.requested', actor: 'system',
-    payload: {
-      dispatch_seq: event.seq,
-      reviews: records.map((r) => ({
-        item_key: r.item_key, review_path: r.review_path,
-        artifact_path: r.artifact_path, content_sha256: r.content_sha256,
-      })),
-    },
-  }, event.session_id);
+  // 人工已决定的复核拥有 session 状态；重放不得把 failed/approved 回写成 awaiting_review。
+  const allRows = listReviewRows(event.session_id, event.tenant_id);
+  if (!allRows.some((r) => r.status !== 'pending')) {
+    updateStatus(event.session_id, event.tenant_id, 'awaiting_review');
+  } else if (allRows.some((r) => r.status === 'rejected')) {
+    updateStatus(event.session_id, event.tenant_id, 'failed');
+  } else {
+    updateStatus(event.session_id, event.tenant_id, 'awaiting_review');
+  }
+
+  const alreadyRequested = hasReviewRequested(event.session_id, event.tenant_id, event.seq);
+  if (!alreadyRequested) {
+    await eventQueue.enqueue({
+      tenant_id: event.tenant_id, session_id: event.session_id,
+      kind: 'review.requested', actor: 'system',
+      payload: {
+        dispatch_seq: event.seq,
+        reviews: records.map((r) => ({
+          item_key: r.item_key, review_path: r.review_path,
+          artifact_path: r.artifact_path, content_sha256: r.content_sha256,
+        })),
+      },
+    }, event.session_id);
+  }
 
   writeTrace({
     session_id: event.session_id, tenant_id: event.tenant_id, shard: 'review',
     tool: 'write_review', tier: 'specific',
-    input: { dispatch_seq: event.seq, file_count: manifestFiles.length },
-    output: { reviews: records.map((r) => ({ path: r.review_path, status: r.status })) },
+    input: { dispatch_seq: event.seq, file_count: manifest.files.length },
+    output: {
+      reviews: records.map((r) => ({ item_key: r.item_key, status: r.status })),
+      recovered_records: recoveredRecords,
+      review_requested_reused: alreadyRequested,
+    },
     latency_ms: 0, ok: true,
   });
   return records;
@@ -184,6 +245,69 @@ export function listReviewRows(sessionId: string, tenantId: string): ReviewRecor
     SELECT * FROM reviews WHERE session_id=? AND tenant_id=? ORDER BY id ASC
   `).all(sessionId, tenantId) as Array<Record<string, unknown>>;
   return rows.map(mapReview);
+}
+
+/**
+ * 按内容哈希回查本 session 最近一次派活的 dev 写入 checkpoint。
+ * checkpoint 的 item_key 形如 seq<dispatch_seq>-task<task_index>-v1；
+ * 只接受派活 seq 早于本次复核事件的记录，避免把别的派活/别的 session 绑进来。
+ */
+function findDevItemKey(sessionId: string, tenantId: string, reviewSeq: number, contentHash: string): string | null {
+  const rows = getDb().sqlite.prepare(`
+    SELECT item_key FROM workflow_checkpoints
+    WHERE session_id=? AND tenant_id=? AND step='dev' AND status='written' AND content_sha256=?
+  `).all(sessionId, tenantId, contentHash) as Array<{ item_key: string }>;
+  let best: { itemKey: string; dispatchSeq: number } | null = null;
+  for (const row of rows) {
+    const match = /^seq(\d+)-task\d+-v1$/.exec(row.item_key);
+    if (!match) continue;
+    const dispatchSeq = Number(match[1]);
+    if (dispatchSeq >= reviewSeq) continue;
+    if (!best || dispatchSeq > best.dispatchSeq) best = { itemKey: row.item_key, dispatchSeq };
+  }
+  return best?.itemKey ?? null;
+}
+
+/** review.requested 按派活 seq 去重：崩溃重放不得重复投递。 */
+function hasReviewRequested(sessionId: string, tenantId: string, dispatchSeq: number): boolean {
+  const rows = getDb().sqlite.prepare(`
+    SELECT payload FROM events WHERE session_id=? AND tenant_id=? AND type='review.requested'
+  `).all(sessionId, tenantId) as Array<{ payload: string }>;
+  return rows.some((row) => {
+    try {
+      const payload = JSON.parse(row.payload) as { dispatch_seq?: unknown };
+      return Number(payload.dispatch_seq) === dispatchSeq;
+    } catch {
+      return false;
+    }
+  });
+}
+
+function buildReviewBody(base: string, auditHash: string, hash: string, content: Buffer): string {
+  return [
+    `# 待人工复核 · ${base}`,
+    '',
+    '> 批准仅表示可由你手动复制发布；系统不会自动发布。',
+    `> 审核结论哈希：${auditHash}`,
+    `> 产物 SHA-256：${hash}`,
+    '',
+    '## 产物正文（只读副本）',
+    '',
+    content.toString('utf8'),
+    '',
+  ].join('\n');
+}
+
+async function fileExists(target: string): Promise<boolean> {
+  try { await fs.access(target); return true; } catch { return false; }
+}
+
+/** 已存在的复核文件只有在确实是同一产物时才允许复用（保留用户批注，不重写）。 */
+async function assertReviewFileMatches(reviewPath: string, hash: string): Promise<void> {
+  const body = await fs.readFile(reviewPath, 'utf8').catch(() => null);
+  if (body === null || !body.includes(`产物 SHA-256：${hash}`)) {
+    throw new Error(`E_REVIEW_CONFLICT: 已有复核文件与当前产物哈希不一致 ${reviewPath}`);
+  }
 }
 
 function mapReview(r: Record<string, unknown>): ReviewRecord {

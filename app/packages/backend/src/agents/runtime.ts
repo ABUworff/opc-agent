@@ -23,6 +23,24 @@ export interface AgentRuntimeContext {
   tenantId: string;
 }
 
+export interface AgentSessionRunOptions<T> {
+  /**
+   * 已存在出站结果时的复用钩子：返回非 null 表示直接复用（不重复执行副作用），
+   * 返回 null 表示结果不可复用（如被截断/结构不符），由调用方重跑。
+   */
+  reuse?: (payload: Record<string, unknown>) => T | null;
+  /** 保存完整结果而不是摘要（供下次复用）；超限仍会退化为摘要并标记 __truncated。 */
+  storeFullResult?: boolean;
+}
+
+/**
+ * dev/audit 与 review 唯一的 item_key 来源。
+ * 以派活事件 seq（secretary.dispatched）+ task_index 为准，复核事件 seq 不能自造 key。
+ */
+export function taskItemKey(dispatchSeq: number, taskIndex: number): string {
+  return `seq${dispatchSeq}-task${taskIndex}-v1`;
+}
+
 /** 用动态导入拿 handler，避免 workflow/runtime/dev 之间的静态循环依赖。 */
 const HANDLER_LOADERS: Record<Exclude<AgentName, 'audit'>, () => Promise<AgentHandler>> = {
   marketing: async () => (await import('./marketing.js')).handleMarketing,
@@ -63,23 +81,25 @@ export async function dispatchToAgent(
     status: 'pending',
   });
 
-  // 崩溃/续跑重放：该事件已经成功处理过，直接返回持久化出站结果。
-  if (inbound.status === 'processed') {
-    const outbound = findMessage(event.tenant_id, event.session_id, agent, event.seq, 'out');
-    if (outbound) {
-      writeTrace({
-        session_id: agentSession.session_id,
-        tenant_id: event.tenant_id,
-        shard: agent,
-        tool: 'agent_message_replay',
-        tier: 'system',
-        input: { business_session_id: event.session_id, event_seq: event.seq, kind: event.kind },
-        output: { message_id: outbound.id, reused_outbound: true },
-        latency_ms: 0,
-        ok: true,
-      });
-      return outbound.payload;
+  // 崩溃/续跑重放：出站结果已持久化就复用（出站只在 handler 成功后写入），
+  // 不重复执行副作用；入站状态若因崩溃仍为 pending/failed，这里补记为 processed。
+  const replay = findMessage(event.tenant_id, event.session_id, agent, event.seq, 'out');
+  if (replay) {
+    if (inbound.status !== 'processed') {
+      markInboundStatus(event.tenant_id, event.session_id, agent, event.seq, 'processed', null);
     }
+    writeTrace({
+      session_id: agentSession.session_id,
+      tenant_id: event.tenant_id,
+      shard: agent,
+      tool: 'agent_message_replay',
+      tier: 'system',
+      input: { business_session_id: event.session_id, event_seq: event.seq, kind: event.kind },
+      output: { message_id: replay.id, reused_outbound: true },
+      latency_ms: 0,
+      ok: true,
+    });
+    return replay.payload;
   }
 
   writeTrace({
@@ -173,6 +193,7 @@ export async function runInAgentSession<T>(
     input: Record<string, unknown>;
   },
   run: (ctx: AgentRuntimeContext) => Promise<T>,
+  options: AgentSessionRunOptions<T> = {},
 ): Promise<T> {
   const agentSession = ensureAgentSession(params.businessSessionId, params.tenantId, agent);
   const inbound = postInboundMessage({
@@ -186,6 +207,30 @@ export async function runInAgentSession<T>(
     payload: params.input,
     status: 'pending',
   });
+
+  // 崩溃窗口：出站已落但入站未标 processed 时同样复用，避免重复审核。
+  const replay = findMessage(params.tenantId, params.businessSessionId, agent, params.eventSeq, 'out');
+  if (replay && options.reuse) {
+    const reused = options.reuse(replay.payload);
+    if (reused !== null) {
+      if (inbound.status !== 'processed') {
+        markInboundStatus(params.tenantId, params.businessSessionId, agent, params.eventSeq, 'processed', null);
+      }
+      writeTrace({
+        session_id: agentSession.session_id,
+        tenant_id: params.tenantId,
+        shard: agent,
+        tool: 'agent_message_replay',
+        tier: 'system',
+        input: { business_session_id: params.businessSessionId, event_seq: params.eventSeq, kind: params.kind },
+        output: { message_id: replay.id, reused_outbound: true },
+        latency_ms: 0,
+        ok: true,
+      });
+      return reused;
+    }
+  }
+
   writeTrace({
     session_id: agentSession.session_id,
     tenant_id: params.tenantId,
@@ -219,7 +264,7 @@ export async function runInAgentSession<T>(
       direction: 'out',
       eventSeq: params.eventSeq,
       kind: params.kind,
-      payload: summarizeResult(result),
+      payload: options.storeFullResult ? fullResultPayload(result) : summarizeResult(result),
       status: 'processed',
     });
     markInboundStatus(params.tenantId, params.businessSessionId, agent, params.eventSeq, 'processed', null);
@@ -284,6 +329,20 @@ function summarizeResult(result: unknown): Record<string, unknown> {
     else out[key] = value;
   }
   return out;
+}
+
+/**
+ * 需要跨重放复用的结果（如 audit_check）保存完整 JSON，但设上限；
+ * 超限退化为摘要并标记 __truncated，复用方必须拒绝截断结果。
+ */
+function fullResultPayload(result: unknown): Record<string, unknown> {
+  if (result && typeof result === 'object') {
+    try {
+      const serialized = JSON.stringify(result);
+      if (serialized.length <= 512 * 1024) return JSON.parse(serialized) as Record<string, unknown>;
+    } catch { /* 落到摘要 */ }
+  }
+  return { ...summarizeResult(result), __truncated: true };
 }
 
 export type { AgentMessage };
