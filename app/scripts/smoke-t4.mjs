@@ -228,10 +228,27 @@ result.legacyFailure = queryTraces('bootstrap', LEGACY_BAD, 50)
   .filter((t) => t.tool === 'session_create')
   .map((t) => ({ ok: t.ok, error: t.error }));
 
+// 6f) legacy 直调 phone tenant：必须在 ensureTenant 之前被拦，0 session/0 目录/唯一 ok:false trace
+const LEGACY_PHONE = '13900139000';
+let legacyPhoneThrown = null;
+try {
+  await sessionTool.run({ tenant_id: LEGACY_PHONE }, {
+    sessionId: 'bootstrap', tenantId: LEGACY_PHONE,
+    tenantDir: path.join(dataDir, 'tenants', LEGACY_PHONE), emit: () => {},
+  });
+} catch (err) { legacyPhoneThrown = err instanceof Error ? err.message : String(err); }
+result.legacyPhoneThrown = legacyPhoneThrown;
+result.legacyPhoneSessions = getDb().sqlite
+  .prepare('SELECT COUNT(*) AS c FROM sessions WHERE tenant_id = ?').get(LEGACY_PHONE).c;
+result.legacyPhoneDir = fs.existsSync(path.join(dataDir, 'tenants', LEGACY_PHONE));
+result.legacyPhoneTraces = queryTraces('bootstrap', 'bootstrap', 100)
+  .filter((t) => t.tool === 'session_create')
+  .map((t) => ({ ok: t.ok, error: t.error, tenant_id: t.tenant_id, input: t.input }));
+
 // 执行前失败挂调用上下文（bootstrap）；成功挂新 session；两者不重复
 result.bootstrapSessionTraces = queryTraces('bootstrap', tenant, 100)
   .filter((t) => t.tool === 'session_create')
-  .map((t) => ({ ok: t.ok, error: t.error, input: t.input }));
+  .map((t) => ({ ok: t.ok, error: t.error, tenant_id: t.tenant_id, input: t.input }));
 result.sessionCreateLeak = JSON.stringify([
   ...result.bootstrapSessionTraces,
   ...(result.sessionCreateOutcome ?? []),
@@ -259,6 +276,21 @@ async function main() {
   // 工具注册真值由文末进程内 executor probe 直接读 registry 并真实调用 tool_search 验证；
   // HTTP 工具面是否收敛由 API 分片负责（M5 的 smoke-t7 覆盖），T4 不做跨分片断言，保证本分支可独立合并。
   const sid = await makeSession();
+
+  // HTTP 建会话 phone tenant：legacy 路由也必须在建 session/目录之前拦住（不能只靠 invoke）
+  const HTTP_PHONE_TENANT = '13700137000';
+  const httpPhone = await req('/api/sessions', {
+    method: 'POST', body: JSON.stringify({ tenant_id: HTTP_PHONE_TENANT }),
+  });
+  assert.equal(httpPhone.status, 400, JSON.stringify(httpPhone.body));
+  assert.equal(httpPhone.body.error.code, 'E_SENSITIVE_INPUT_BLOCKED');
+  assert.equal(String(httpPhone.body.error.message).includes(HTTP_PHONE_TENANT), false,
+    '拒绝信息不得回显 phone 原文');
+  const phoneSessions = await req(`/api/sessions?tenant_id=${HTTP_PHONE_TENANT}`);
+  assert.equal(phoneSessions.body.sessions.length, 0, 'HTTP phone tenant 不得创建 session');
+  assert.equal(fs.existsSync(path.join(DATA_ROOT, 'tenants', HTTP_PHONE_TENANT)), false,
+    'HTTP phone tenant 不得创建目录');
+  ok('HTTP 建会话：phone tenant 被 E_SENSITIVE_INPUT_BLOCKED 拒绝（0 session/0 目录）');
 
   // ========== write ==========
   const testFile = path.join(DATA_ROOT, 'tenants', TENANT, 'tools', 'note.md');
@@ -587,6 +619,21 @@ async function main() {
     'legacy 失败 trace 的 error 必须以归类错误码开头');
   ok('session_create legacy 失败：自写 trace 带可归类 E_* 码');
 
+  // legacy 直调 phone tenant：legacy 路径也必须前置拦截敏感入参（不能只靠 invoke）
+  assert.ok(String(probe.legacyPhoneThrown).startsWith('E_SENSITIVE_INPUT_BLOCKED'),
+    `legacy phone tenant 应被 E_SENSITIVE_INPUT_BLOCKED 拒绝，实际 ${probe.legacyPhoneThrown}`);
+  assert.equal(String(probe.legacyPhoneThrown).includes('13900139000'), false, '错误信息不得回显 phone 原文');
+  assert.equal(probe.legacyPhoneSessions, 0, 'legacy phone tenant 不得创建 session');
+  assert.equal(probe.legacyPhoneDir, false, 'legacy phone tenant 不得创建目录');
+  assert.equal(probe.legacyPhoneTraces.length, 1,
+    `legacy 敏感入参应恰好一条 ok:false trace，实际 ${probe.legacyPhoneTraces.length}`);
+  assert.equal(probe.legacyPhoneTraces[0].ok, false);
+  assert.ok(String(probe.legacyPhoneTraces[0].error).startsWith('E_SENSITIVE_INPUT_BLOCKED'));
+  assert.equal(probe.legacyPhoneTraces[0].tenant_id, 'bootstrap', '敏感 tenant 原文不得写进 trace');
+  assert.equal(JSON.stringify(probe.legacyPhoneTraces).includes('13900139000'), false,
+    'legacy 敏感入参 trace 不得含 phone 原文');
+  ok('session_create legacy 敏感入参：phone tenant 在 ensureTenant 前被拦（0 session/0 目录/唯一 ok:false trace）');
+
   // ========== 跨租户隔离 ==========
   const otherTenant = TENANT + '-other';
   const cross = await req('/api/tools/invoke', {
@@ -604,7 +651,7 @@ async function main() {
   try { assert.equal(1, 2, 'meta-test 探针'); } catch { probeThrew = true; }
   assert.equal(probeThrew, true, 'meta-test 失败：断言被绕过（探针未抛错）');
   // 同时确认本轮所有 ok() 计数与已打印项一致（无静默跳过）
-  assert.ok(passed >= 46, `meta-test：实际执行项 ${passed} < 预期 46，可能有跳过`);
+  assert.ok(passed >= 48, `meta-test：实际执行项 ${passed} < 预期 48，可能有跳过`);
   ok('meta-test：断言探针有效 + 全部用例真实执行');
 
   console.log(`[T4 smoke] 全部通过（${passed} 项）`);

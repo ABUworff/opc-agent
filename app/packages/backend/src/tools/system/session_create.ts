@@ -4,10 +4,12 @@ import { createSession } from '../../session/session.js';
 import { ensureTenant } from '../../data/tenant.js';
 import { getDb } from '../../data/db.js';
 import { writeTrace } from '../../trace/tracer.js';
+import { scanSensitiveValue } from '../../agents/audit/sensitive.js';
 
 const ERRORS = [
   { code: 'E_TENANT_ID_INVALID', meaning: '租户 id 非法' },
   { code: 'E_DB_NOT_INITIALIZED', meaning: '数据库未初始化' },
+  { code: 'E_SENSITIVE_INPUT_BLOCKED', meaning: '入参命中敏感信息规则，拒绝执行（原值不回显、不落 trace）' },
 ];
 
 /** legacy 直调（未经 invoke）时自写失败 trace 也必须带可归类错误码 */
@@ -49,6 +51,32 @@ export const tool: ToolDefinition = {
     const { dataRoot } = getDb();
     const managed = (ctx as ToolContext & { managedByInvoke?: boolean }).managedByInvoke === true;
     const start = performance.now();
+
+    // managed 路径已由 invoke 在副作用前拦截敏感入参；legacy 直接 tool.run 绕过了执行器，
+    // 这里必须用同一套 scanSensitiveValue 前置守卫，否则 phone tenant 会真的建出租户目录/session。
+    if (!managed) {
+      const findings = scanSensitiveValue(input);
+      if (findings.length) {
+        const codes = [...new Set(findings.map((f) => f.rule_id))].join(',');
+        const fields = [...new Set(findings.map((f) => f.field).filter(Boolean))].slice(0, 20).join(',');
+        const message = `入参命中敏感信息规则：${codes}${fields ? `；字段：${fields}` : ''}。原值未写入 trace`;
+        writeTrace({
+          // 命中值若就是 tenant_id，租户原文同样不得落库：拒绝记录记到 bootstrap。
+          session_id: 'bootstrap',
+          tenant_id: 'bootstrap',
+          shard: 'system',
+          tool: 'session_create',
+          tier: 'system',
+          input: { blocked: true, rule_ids: codes.split(','), fields },
+          output: null,
+          error: legacyErrorText(`E_SENSITIVE_INPUT_BLOCKED: ${message}`),
+          latency_ms: Math.round(performance.now() - start),
+          ok: false,
+        });
+        throw new Error(`E_SENSITIVE_INPUT_BLOCKED: ${message}`);
+      }
+    }
+
     try {
       ensureTenant(dataRoot, tenant_id);
       const session = createSession(tenant_id);
