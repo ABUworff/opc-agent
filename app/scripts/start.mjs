@@ -3,7 +3,7 @@
  * 后端 dist + 前端 out（electron-vite build 产物），不开 dev server。
  * dev 调试请用 npm run dev。
  */
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,6 +13,7 @@ const APP_ROOT = path.resolve(__dirname, '..');
 const BACKEND_ENTRY = path.join(APP_ROOT, 'packages/backend/dist/index.js');
 const FRONTEND_MAIN = path.join(APP_ROOT, 'packages/frontend/.vite/build/main.cjs');
 const PORT = Number(process.env.OPC_PORT ?? 4317);
+if (!process.env.OPC_DATA_DIR) process.env.OPC_DATA_DIR = path.join(APP_ROOT, 'data');
 
 const children = [];
 let shuttingDown = false;
@@ -39,10 +40,20 @@ function launch(name, cmd, args, extraEnv = {}) {
   return child;
 }
 
+function killTree(child) {
+  if (!child || child.killed || !child.pid) return;
+  if (process.platform === 'win32') {
+    // Electron 会派生 renderer/GPU 子进程；按进程树回收，避免残留空白窗口。
+    spawnSync('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
+    return;
+  }
+  try { process.kill(-child.pid, 'SIGTERM'); } catch { try { child.kill('SIGTERM'); } catch { /* 已退出 */ } }
+}
+
 function shutdown(code = 0) {
   if (shuttingDown) return;
   shuttingDown = true;
-  for (const c of children) if (!c.killed) c.kill('SIGTERM');
+  for (const c of children) killTree(c);
   setTimeout(() => process.exit(code), 500);
 }
 

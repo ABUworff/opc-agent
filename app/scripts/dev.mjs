@@ -6,13 +6,15 @@
  * 因此这里不注入任何 renderer 地址，只传后端地址；曾注入的 OPC_RENDERER_URL
  * 指向一个从未监听的 5273，会让 main 去 loadURL 一个死地址导致白屏。
  */
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = path.resolve(__dirname, '..');
 const PORT = Number(process.env.OPC_PORT ?? 4317);
+// 与 Electron 使用同一数据根；显式 OPC_DATA_DIR 优先，源码默认 app/data。
+if (!process.env.OPC_DATA_DIR) process.env.OPC_DATA_DIR = path.join(APP_ROOT, 'data');
 
 const children = [];
 let shuttingDown = false;
@@ -39,12 +41,21 @@ function launch(name, cmd, args, cwd, extraEnv = {}) {
   return child;
 }
 
+function killTree(child) {
+  if (!child || child.killed || !child.pid) return;
+  if (process.platform === 'win32') {
+    // 前端子树是 Node(build-frontend) -> Electron -> renderer/GPU；必须整树回收，
+    // 否则只杀中间进程会留下连不上后端的白色死窗口。
+    spawnSync('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
+    return;
+  }
+  try { process.kill(-child.pid, 'SIGTERM'); } catch { try { child.kill('SIGTERM'); } catch { /* 已退出 */ } }
+}
+
 function shutdown(code = 0) {
   if (shuttingDown) return;
   shuttingDown = true;
-  for (const c of children) {
-    if (!c.killed) c.kill('SIGTERM');
-  }
+  for (const c of children) killTree(c);
   setTimeout(() => process.exit(code), 500);
 }
 

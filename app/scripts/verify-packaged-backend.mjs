@@ -2,8 +2,13 @@
  * 在独立临时目录验证打包后的后端 exe：
  *   - 默认仅复制 opc-agent-backend.exe；T4 所需 cu-server.exe 作为显式可选辅助文件复制到 bin/
  *   - 4519 端口、独立 OPC_DATA_DIR、独立 PKG_NATIVE_CACHE_PATH
- *   - 完整运行当前 smoke-all.mjs（不固定断言总数、不复制旧 smoke）
+ *   - 断言启动日志里注册工具数 ≥80 且含 create_agent/group_send/task_create/wait_for_event/
+ *     swarm_spawn/skill_list/plugin_install（安装版顶层分片工具不能被漏打包）
+ *   - 完整运行当前 smoke-all.mjs（T1–T9 + 复核 + 工具层 15 套，不固定断言总数、不复制旧 smoke）
  *   - 重启后运行现有 verify-t7-restart.mjs，并复查 T6 memory 持久化/幂等
+ *   - 旧库迁移：复制 app/data/opc-agent.db(+WAL/SHM) 到隔离目录，用被测 exe 跑一次迁移，
+ *     断言不丢表、既有业务表行数不减少（TR-13.2 / TR-1.3 的重复迁移无副作用）
+ *   - 结果写 verificationRoot/verification-result.json，同一内容复制到 release/opc-agent-backend.verify.json
  *
  * 用法：
  *   node scripts/verify-packaged-backend.mjs
@@ -61,6 +66,9 @@ const logsDir = path.join(verificationRoot, 'logs');
 const copiedExe = path.join(runtimeDir, 'opc-agent-backend.exe');
 const copiedCu = path.join(runtimeDir, 'bin', 'cu-server.exe');
 const resultFile = path.join(verificationRoot, 'verification-result.json');
+// 同时留一份在 release/ 与 build.json 并列：临时目录会被系统清理，
+// 交接/报告需要能直接指向一份可追溯的真实结果（内容与临时目录内的完全一致）。
+const releaseResultFile = path.join(appRoot, 'release/opc-agent-backend.verify.json');
 
 fs.mkdirSync(runtimeDir, { recursive: true });
 fs.mkdirSync(dataDir, { recursive: true });
@@ -88,6 +96,7 @@ const result = {
   t6_memory_restart: false,
   process_restart: false,
   missing_cu_mock: false,
+  migration_existing_db: null,
   remote_model_in_exe: false,
   remote_model_requests: 0,
   native_addon_files: [],
@@ -120,15 +129,15 @@ function testEnv() {
   return env;
 }
 
-function runNode(args, label) {
+function runNode(args, label, timeoutMs = 15 * 60 * 1000) {
   log(`${label}: ${path.basename(node)} ${args.map((a) => path.relative(appRoot, a) || a).join(' ')}`);
   const r = spawnSync(node, args, {
     cwd: appRoot,
     env: testEnv(),
     stdio: 'inherit',
-    timeout: 15 * 60 * 1000,
+    timeout: timeoutMs,
   });
-  if (r.error?.code === 'ETIMEDOUT') throw new Error(`${label} 超时 15 分钟`);
+  if (r.error?.code === 'ETIMEDOUT') throw new Error(`${label} 超时 ${Math.round(timeoutMs / 60000)} 分钟`);
   if (r.error) throw r.error;
   if (r.status !== 0) throw new Error(`${label} 失败，退出码 ${r.status ?? r.signal}`);
 }
@@ -188,7 +197,7 @@ async function startBackend(expectedAdapter = 'relay-mcp', envExtra = {}) {
   const pid = child.pid;
   if (!pid) throw new Error('无法取得后端子进程 PID');
   startedPids.push(pid);
-  log(`后端 PID=${pid}；OPC_DATA_DIR=${dataDir}；OPC_CU_BINARY=<unset>`);
+  log(`后端 PID=${pid}；OPC_DATA_DIR=${envExtra.OPC_DATA_DIR ?? dataDir}；OPC_CU_BINARY=<unset>`);
 
   const consume = (chunk) => {
     const text = chunk.toString();
@@ -218,6 +227,21 @@ async function startBackend(expectedAdapter = 'relay-mcp', envExtra = {}) {
   if (!currentLog.includes(`CU adapter = ${expectedAdapter}`)) {
     throw new Error(`启动日志未确认 CU adapter=${expectedAdapter}；拒绝在意外 mock/其他二进制上运行 T4`);
   }
+  // 安装版必须真的带上顶层业务分片工具，不能只打包 tools/**。
+  const toolsLine = /\[backend\] tools=(.+)/.exec(currentLog)?.[1] ?? '';
+  const registeredTools = toolsLine.split(',').map((s) => s.trim()).filter(Boolean);
+  const requiredTools = ['create_agent', 'group_send', 'task_create', 'wait_for_event', 'swarm_spawn', 'skill_list', 'plugin_install'];
+  const missingTools = requiredTools.filter((name) => !registeredTools.includes(name));
+  if (registeredTools.length < 80 || missingTools.length) {
+    throw new Error(`安装版工具层不完整：count=${registeredTools.length} missing=${missingTools.join(',') || 'none'}`);
+  }
+  // 工具层完整性写进 verify JSON，供报告与回归对比（不是只为打印）。
+  result.registered_tools = {
+    count: registeredTools.length,
+    required_present: Object.fromEntries(requiredTools.map((name) => [name, true])),
+    missing: missingTools,
+    sample: registeredTools.slice(0, 20),
+  };
   // 只有“同一 dataRoot 的第二次启动”才算进程重启验证；模型验证用独立 dataRoot，不计入。
   const sameDataRoot = (envExtra.OPC_DATA_DIR ?? dataDir) === dataDir;
   if (sameDataRoot && startCount > 1) result.process_restart = true;
@@ -373,6 +397,67 @@ async function verifyRemoteModelInExe() {
   }
 }
 
+/**
+ * 旧库迁移复验（TR-13.2「数据库迁移」/ TR-1.3 的重复迁移无副作用）：
+ * 复制现有 `app/data/opc-agent.db`（含 WAL/SHM）到隔离目录，用**安装版 exe** 打开一次，
+ * 断言：迁移后不丢表、既有业务表行数不减少。真实源码库只读复制，绝不改动。
+ * 源库不存在时如实记 checked:false，不当作已通过（也不隐藏成 skip）。
+ */
+async function verifyMigrationOnExistingDb() {
+  const sourceDb = path.join(appRoot, 'data/opc-agent.db');
+  const migrationDir = path.join(verificationRoot, 'data-migration');
+  const targetDb = path.join(migrationDir, 'opc-agent.db');
+  if (!fs.existsSync(sourceDb)) {
+    result.migration_existing_db = { checked: false, reason: 'source_db_missing', source_db: sourceDb };
+    log(`未找到 ${sourceDb}；本轮不声称旧库迁移已验证`);
+    return;
+  }
+  fs.rmSync(migrationDir, { recursive: true, force: true });
+  fs.mkdirSync(migrationDir, { recursive: true });
+  for (const suffix of ['', '-wal', '-shm']) {
+    if (fs.existsSync(`${sourceDb}${suffix}`)) {
+      fs.copyFileSync(`${sourceDb}${suffix}`, `${targetDb}${suffix}`);
+    }
+  }
+  const readCounts = async () => {
+    const { default: Database } = await import('better-sqlite3');
+    const db = new Database(targetDb, { readonly: true, fileMustExist: true });
+    try {
+      const tables = db.prepare(
+        "select name from sqlite_master where type='table' and name not like 'sqlite_%'",
+      ).all().map((row) => row.name);
+      const counts = {};
+      for (const table of tables) {
+        counts[table] = db.prepare(`select count(*) as n from "${table}"`).get().n;
+      }
+      return counts;
+    } finally {
+      db.close();
+    }
+  };
+
+  const before = await readCounts();
+  log(`旧库副本 ${Object.keys(before).length} 张表；用被测 exe 打开并执行迁移：${targetDb}`);
+  await stopBackend();
+  await startBackend('relay-mcp', { OPC_DATA_DIR: migrationDir });
+  await stopBackend();
+  const after = await readCounts();
+
+  const missingTables = Object.keys(before).filter((table) => !(table in after));
+  const decreased = Object.keys(before).filter((table) => (after[table] ?? 0) < before[table]);
+  assert.equal(missingTables.length, 0, `迁移后丢失表：${missingTables.join(',')}`);
+  assert.equal(decreased.length, 0,
+    `迁移后行数减少：${decreased.map((t) => `${t}:${before[t]}->${after[t]}`).join(', ')}`);
+  const rowsBefore = Object.values(before).reduce((a, b) => a + b, 0);
+  const rowsAfter = Object.values(after).reduce((a, b) => a + b, 0);
+  result.migration_existing_db = {
+    checked: true, source_db: sourceDb, copy: targetDb,
+    tables_before: Object.keys(before).length, tables_after: Object.keys(after).length,
+    rows_before: rowsBefore, rows_after: rowsAfter,
+  };
+  log(`旧库迁移复验通过：${Object.keys(after).length} 张表，业务行数 ${rowsBefore} -> ${rowsAfter}（未减少、未丢表）`);
+}
+
 function findFiles(dir, predicate) {
   const found = [];
   if (!fs.existsSync(dir)) return found;
@@ -442,7 +527,9 @@ try {
   result.first_health = health1;
 
   // 始终执行 app/scripts 当前版本；smoke-all 会逐个等待退出码，不依赖固定打印总数。
-  runNode([path.join(here, 'smoke-all.mjs')], '完整 T1-T9 smoke');
+  // smoke-all 现在包含旧 T1–T9 + 复核 + 工具层 15 套（org/任务/Swarm/扩展等），
+  // 单次串跑可能超过 15 分钟，故整体放宽到 45 分钟；仍按真实退出码判定，不跳过任何套件。
+  runNode([path.join(here, 'smoke-all.mjs')], '完整 T1-T9 + 工具层 smoke', 45 * 60 * 1000);
   result.smoke_all = true;
   assert.ok(fs.existsSync(path.join(dataDir, 't7-restart-state.json')), 'T7 未写出重启状态');
   assert.ok(fs.existsSync(path.join(dataDir, 't6-restart-state.json')), 'T6 未写出重启状态');
@@ -474,6 +561,9 @@ try {
     fs.renameSync(hiddenCu, copiedCu);
   }
 
+  // 旧库迁移：用现有 app/data 库的只读副本让安装版 exe 跑一次迁移，断言行数不减少。
+  await verifyMigrationOnExistingDb();
+
   snapshotNativeAddon();
   if (result.native_addon_files.length === 0) {
     throw new Error(`未在 ${nativeCacheDir} 找到 pkg 释放的 .node；无法如实证明原生模块加载位置`);
@@ -483,12 +573,15 @@ try {
   result.ok = true;
   result.completed_at = new Date().toISOString();
   fs.writeFileSync(resultFile, JSON.stringify(result, null, 2));
-  log('全部验证通过：T1-T7、重启持久化、无 CU 明确 mock、原生缓存');
+  fs.writeFileSync(releaseResultFile, JSON.stringify(result, null, 2));
+  log('全部验证通过：T1-T7、重启持久化、旧库迁移、无 CU 明确 mock、原生缓存');
   log(`验证结果：${resultFile}`);
+  log(`结果副本：${releaseResultFile}`);
 } catch (err) {
   result.error = err.stack ?? err.message;
   result.completed_at = new Date().toISOString();
   try { fs.writeFileSync(resultFile, JSON.stringify(result, null, 2)); } catch {}
+  try { fs.writeFileSync(releaseResultFile, JSON.stringify(result, null, 2)); } catch {}
   console.error(`[verify-exe] 失败：${err.stack ?? err.message}`);
   console.error(`[verify-exe] 现场保留：${verificationRoot}`);
   console.error(`[verify-exe] 最近后端日志：\n${currentLog.slice(-12_000)}`);

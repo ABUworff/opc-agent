@@ -93,6 +93,16 @@ const entryPoints = [
   path.join(backendDist, 'index.js'),
   ...listJsFiles(path.join(backendDist, 'tools')),
 ];
+// registry 用计算式动态 import 扫描业务分片，esbuild 无法静态发现；
+// 必须显式列为入口，否则安装版 exe 只带 tools/**，Agent/组织/任务/Swarm/扩展全部缺失。
+const topLevelShards = [
+  'org', 'communication', 'tasks', 'runtime', 'swarm', 'extensions',
+  'network', 'trigger', 'marketing', 'secretary', 'dev', 'audit', 'review', 'memory',
+];
+for (const shard of topLevelShards) {
+  const dir = path.join(backendDist, shard);
+  if (fs.existsSync(dir)) entryPoints.push(...listJsFiles(dir));
+}
 await esbuild.build({
   absWorkingDir: appRoot,
   entryPoints,
@@ -117,6 +127,21 @@ const bundledReview = listJsFiles(bundleRoot)
   .some((code) => code.includes("status='pending'") && code.includes('claim.changes !== 1'));
 if (!bundledReview) {
   throw new Error('esbuild bundle 中未找到 review 原子抢占修复；停止 pkg 打包');
+}
+
+// 安装版工具层完整性：顶层业务分片的工具文件必须真的进入 bundle。
+const bundleFiles = listJsFiles(bundleRoot).map((file) => path.relative(bundleRoot, file).replaceAll('\\', '/'));
+for (const required of [
+  'org/create_agent.js',
+  'communication/group_send.js',
+  'tasks/create_task.js',
+  'tools/runtime/wait-tools.js',
+  'swarm/swarm-spawn.js',
+  'extensions/skill_list.js',
+]) {
+  if (!bundleFiles.includes(required)) {
+    throw new Error(`esbuild bundle 缺少顶层分片工具 ${required}；安装版会丢失工具能力`);
+  }
 }
 
 // pkg 需要从入口所在目录解析 external 模块；只复制运行所需包，

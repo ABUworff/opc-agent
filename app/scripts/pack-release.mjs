@@ -64,18 +64,29 @@ const cuCandidates = [
 const cu = cuCandidates.find((p) => fs.existsSync(p));
 if (cu) copy(cu, path.join(releaseRoot, 'bin', path.basename(cu)));
 
+// 后端单文件（若已构建）与 CU 一起放入运行目录；启动脚本与前端 bootBackend 都按这个相对布局找它。
+// 安装版前端会从 resources/ 拉起 exe；本目录属于“外部脚本先起后端”的布局，脚本里的相对路径必须真实存在。
+const backendExe = path.join(appRoot, 'release/opc-agent-backend.exe');
+const hasBackendExe = fs.existsSync(backendExe);
+if (hasBackendExe) copy(backendExe, path.join(releaseRoot, 'opc-agent-backend.exe'));
+const packagedBin = path.join(appRoot, 'release/bin');
+if (fs.existsSync(packagedBin)) copy(packagedBin, path.join(releaseRoot, 'bin'));
+
 const launchers = {
-  'start-backend.cmd': '@echo off\r\nsetlocal\r\nset "OPC_DATA_DIR=%~dp0data"\r\nif not defined OPC_PORT set "OPC_PORT=4317"\r\nif exist "%~dp0opc-agent-backend.exe" (\r\n  "%~dp0opc-agent-backend.exe"\r\n) else if exist "%~dp0runtime\\node.exe" (\r\n  "%~dp0runtime\\node.exe" "%~dp0backend\\index.js"\r\n) else (\r\n  node "%~dp0backend\\index.js"\r\n)\r\npause\r\n',
-  'start-frontend.cmd': '@echo off\r\nsetlocal\r\nset "ELECTRON_RUN_AS_NODE="\r\nset "OPC_BACKEND_URL=http://127.0.0.1:4317"\r\nset "OPC_DATA_DIR=%~dp0data"\r\nstart "" "%~dp0electron\\electron.exe" "%~dp0frontend"\r\n',
+  // 数据根与前端一致：%~dp0data；前端只探活不 spawn（有 OPC_BACKEND_URL）。
+  'start-backend.cmd': '@echo off\r\nsetlocal\r\nset "OPC_DATA_DIR=%~dp0data"\r\nif not defined OPC_PORT set "OPC_PORT=4317"\r\nset "OPC_HOST=127.0.0.1"\r\nif exist "%~dp0opc-agent-backend.exe" (\r\n  "%~dp0opc-agent-backend.exe"\r\n) else if exist "%~dp0runtime\\node.exe" (\r\n  "%~dp0runtime\\node.exe" "%~dp0backend\\index.js"\r\n) else (\r\n  node "%~dp0backend\\index.js"\r\n)\r\npause\r\n',
+  'start-frontend.cmd': '@echo off\r\nsetlocal\r\nset "ELECTRON_RUN_AS_NODE="\r\nset "OPC_DATA_DIR=%~dp0data"\r\nif not defined OPC_PORT set "OPC_PORT=4317"\r\nset "OPC_BACKEND_URL=http://127.0.0.1:%OPC_PORT%"\r\nstart "" "%~dp0electron\\electron.exe" "%~dp0frontend"\r\n',
   'README-运行.txt': [
     'opc-agent 运行目录（T1-T8 功能验收后组装）',
     '',
-    '1. 先运行 start-backend.cmd；若目录含 opc-agent-backend.exe，则无需系统 Node。',
+    '1. 先运行 start-backend.cmd；本目录含 opc-agent-backend.exe 时无需系统 Node。',
     '   若使用 backend/ 下的 JS 产物且没有独立 exe，才需要 Node.js 22.19+。',
     '2. 再运行 start-frontend.cmd；前端使用随目录 Electron。',
-    '3. 数据写入本目录 data/，不会写入源码目录；请对整个目录有写权限。',
+    '   前端只探活不 spawn（start-frontend.cmd 已设置 OPC_BACKEND_URL），后端必须由第 1 步先起。',
+    '3. 前后端数据根都是本目录 data/（两个 .cmd 都设置 OPC_DATA_DIR=%~dp0data），不会写入源码目录。',
     '4. CU 二进制存在时使用 relay-cu；不存在时后端明确降级 mock。',
-    '5. 前端另有未签名 Squirrel Setup.exe 与 zip，位于 packages/frontend/out/make。',
+    '5. 前端另有未签名 Squirrel Setup.exe 与 zip，位于 packages/frontend/out/make；',
+    '   安装版自带 resources/opc-agent-backend.exe，由主进程自己拉起后端。',
     '6. 后端单 exe 运行时会释放 better-sqlite3 原生模块到缓存；并非零磁盘写入。',
     '',
   ].join('\r\n'),
@@ -84,20 +95,22 @@ for (const [name, content] of Object.entries(launchers)) {
   fs.writeFileSync(path.join(releaseRoot, name), content, 'utf8');
 }
 
-// 后端单文件（若已构建）与 CU 一起放入运行目录；启动脚本优先使用它。
-const backendExe = path.join(appRoot, 'release/opc-agent-backend.exe');
-if (fs.existsSync(backendExe)) copy(backendExe, path.join(releaseRoot, 'opc-agent-backend.exe'));
-const packagedCu = path.join(appRoot, 'release/bin/cu-server.exe');
-if (fs.existsSync(packagedCu)) copy(packagedCu, path.join(releaseRoot, 'bin/cu-server.exe'));
-
 // Electron 运行时随前端交付（体积较大，但避免要求用户另装 Node/Electron）。
 const electronDist = path.join(appRoot, 'node_modules/electron/dist');
 if (fs.existsSync(electronDist)) copy(electronDist, path.join(releaseRoot, 'electron'));
 
 console.log(`[pack] done: ${releaseRoot}`);
-if (fs.existsSync(path.join(releaseRoot, 'opc-agent-backend.exe'))) {
+if (hasBackendExe) {
   console.log('[pack] backend = 随目录单 exe（运行时释放 better-sqlite3 原生模块）。');
+  if (fs.existsSync(path.join(releaseRoot, 'bin', 'cu-server.exe'))) {
+    console.log('[pack] CU helper = bin/cu-server.exe');
+  } else {
+    console.log('[pack] CU helper 缺失：后端运行时将明确降级 mock。');
+  }
 } else {
-  console.log('[pack] 注意：未找到后端 exe，JS 产物仍需 Node；可先运行 npm run pack:backend-exe。');
+  // 不假通过：发布目录缺后端 exe 时，交付物就是“打得开但没数据”的残品。
+  console.error(`[pack] 失败：未找到 ${backendExe}`);
+  console.error('[pack] 请先运行 npm run pack:backend-exe 再组装发布目录。');
+  process.exitCode = 1;
 }
 console.log('[pack] 前端 Setup/zip 见 release/installers（需另行 make）；均未代码签名。');

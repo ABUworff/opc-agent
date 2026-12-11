@@ -83,6 +83,9 @@ function memoryInvokeOpts(t, sid) {
   return {
     sessionId: sid, tenantId: t, tenantDir: path.join(DATA_ROOT, 'tenants', t),
     shard: 'memory', maxRetries: 0, backoffMs: 0,
+    // 进程内探针代表内部固定工作流；生产默认已改为 trustedInternal=false。
+    // 这里刻意不带 internalAgent='memory'，用于验证 memory_write 自身的身份门禁。
+    trustedInternal: true,
   };
 }
 async function message(t, sid, type, payload) {

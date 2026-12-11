@@ -37,6 +37,7 @@ function write(file, content) {
 function sha256(text) { return crypto.createHash('sha256').update(text).digest('hex'); }
 
 async function req(pathname, init) {
+  if (process.env.OPC_SMOKE_TRACE_REQ === '1') console.log('[t5-req]', init?.method ?? 'GET', pathname);
   const res = await fetch(`${BASE}${pathname}`, {
     ...init,
     headers: { 'content-type': 'application/json', ...(init?.headers ?? {}) },
@@ -113,6 +114,8 @@ async function writeArtifact(t, sid, c, patch = {}) {
     sessionId: sid,
     tenantId: t,
     tenantDir: path.join(DATA_ROOT, 'tenants', t),
+    // 进程内探针属于内部固定工作流；生产默认已改为 trustedInternal=false。
+    trustedInternal: true,
     maxRetries: 0,
     backoffMs: 0,
   });

@@ -98,6 +98,8 @@ const sid = 'probe-session-' + Date.now();
 const opts = {
   sessionId: sid, tenantId: tenant, tenantDir: path.join(dataDir, 'tenants', tenant),
   shard: 'tools', maxRetries: 0, backoffMs: 0,
+  // 进程内探针属于内部固定工作流；生产默认已改为 trustedInternal=false。
+  trustedInternal: true,
 };
 const schema = (required, properties) => ({
   $schema: 'http://json-schema.org/draft-07/schema#',

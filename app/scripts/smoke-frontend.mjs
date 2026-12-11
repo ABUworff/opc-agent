@@ -448,8 +448,8 @@ async function main() {
     await proxy.setMode('ok');
     ok('200 零字节响应：health/reviews/audit 全部 reject E_BRIDGE_NOT_JSON（status=200、提示空响应）');
 
-    await waitFor('demo UI 渲染', () => cdp.eval(`document.querySelectorAll('.rail__btn').length >= 4`));
-    assert.equal(await cdp.eval(`document.title`), 'Owner · 员工工作台（前端设计演示）');
+    await waitFor('demo UI 渲染', () => cdp.eval(`document.querySelectorAll('#railNav .ib').length >= 4`));
+    assert.equal(await cdp.eval(`document.title`), 'OWNER');
     ok('demo UI（导航/会话/主区）在真实窗口内渲染');
 
     await waitFor('session 自动恢复', async () => {
@@ -616,14 +616,14 @@ async function main() {
     await waitFor('页面可见', async () => (await cdp.eval('document.visibilityState')) === 'visible', 8000);
     const heightInChat = Number.parseFloat(await cdp.eval(`document.getElementById('opc-live').style.maxHeight`));
     assert.ok(heightInChat > 0, `聊天视图面板高度异常：${heightInChat}`);
-    await cdp.eval(`document.querySelector('.rail__btn[data-id="settings"]').click()`);
-    await waitFor('切到设置视图', async () => (await cdp.eval(`document.getElementById('app').dataset.view`)) === 'settings');
+    await cdp.eval(`document.querySelector('#railNav .ib[data-nav="设置"]').click()`);
+    await waitFor('切到设置视图', async () => (await cdp.eval(`document.getElementById('app').dataset.page`)) === 'settings');
     await waitFor('设置视图上面板高度重算', async () => {
       const h = Number.parseFloat(await cdp.eval(`document.getElementById('opc-live').style.maxHeight`));
       return h > heightInChat + 20 ? h : null;
     }, 8000);
-    await cdp.eval(`document.querySelector('.rail__btn[data-id="chat"]').click()`);
-    await waitFor('切回消息视图', async () => (await cdp.eval(`document.getElementById('app').dataset.view`)) === 'chat');
+    await cdp.eval(`document.querySelector('#railNav .ib[data-nav="消息"]').click()`);
+    await waitFor('切回消息视图', async () => (await cdp.eval(`document.getElementById('app').dataset.page`)) === 'chat');
     ok('页面可见（Page.bringToFront）下切换视图，面板高度按停靠区重算（' + heightInChat + 'px → 更高）');
 
     // ---------- 11.1 hidden 文档：跳过 View Transition 直接更新 ----------
@@ -633,9 +633,9 @@ async function main() {
       document.startViewTransition = function (...args) { calls++; return orig.apply(document, args); };
       Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
       Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
-      document.querySelector('.rail__btn[data-id="board"]').click();
+      document.querySelector('#railNav .ib[data-nav="看板"]').click();
       await new Promise((r) => setTimeout(r, 300));
-      const after = document.getElementById('app').dataset.view;
+      const after = document.getElementById('app').dataset.page;
       document.startViewTransition = orig;
       delete document.hidden;
       delete document.visibilityState;
@@ -644,8 +644,8 @@ async function main() {
     assert.equal(hiddenRun.after, 'board', `hidden 文档切换视图未生效：${JSON.stringify(hiddenRun)}`);
     assert.equal(hiddenRun.calls, 0, `hidden 文档不应启动 View Transition：${JSON.stringify(hiddenRun)}`);
     assert.equal(hiddenRun.visibleAgain, 'visible', '恢复可见性失败');
-    await cdp.eval(`document.querySelector('.rail__btn[data-id="chat"]').click()`);
-    await waitFor('切回消息视图', async () => (await cdp.eval(`document.getElementById('app').dataset.view`)) === 'chat');
+    await cdp.eval(`document.querySelector('#railNav .ib[data-nav="消息"]').click()`);
+    await waitFor('切回消息视图', async () => (await cdp.eval(`document.getElementById('app').dataset.page`)) === 'chat');
     ok('document.hidden 时跳过 View Transition 直接更新（0 次调用），恢复可见后切换正常');
 
     // ---------- 12. 无控制台异常 ----------
