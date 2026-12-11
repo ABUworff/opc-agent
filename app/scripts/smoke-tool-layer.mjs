@@ -29,6 +29,7 @@ const suites = [
   ['cu-policy', ['scripts/smoke-cu-policy.mjs']],
   ['agent-loop', ['scripts/smoke-agent-loop.mjs']],
   ['real-model', ['scripts/smoke-real-model.mjs']],
+  ['model-config', ['scripts/smoke-model-config.mjs']],
   ['extensions', ['scripts/smoke-extensions.mjs']],
   ['swarm', ['scripts/smoke-swarm.mjs']],
   ['data-root', ['--test', 'scripts/smoke-data-root.mjs']],

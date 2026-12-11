@@ -512,7 +512,7 @@ window.OPC = {
   ],
   providers: [
     { id: "p1", name: "DeepSeek", type: "DeepSeek", host: "api.deepseek.com", desc: "DeepSeek 官方 API · chat 与 reasoner 两档模型", models: 2, enabled: true, state: "已启用", baseUrl: "https://api.deepseek.com/v1", model: "deepseek-chat", keyMask: "••••••••8f3a", keyTail: "8f3a", egress: true, storage: "已安全存储（Windows 凭据 · DPAPI）", budget: 12.4, calls: 328, latency: 812 },
-    { id: "p2", name: "自建中转", type: "OpenAI 兼容", host: "api.mycorp.com", desc: "自建中转网关 · 支持全部 OpenAI 兼容模型", models: 5, enabled: false, state: "未启用", baseUrl: "https://api.mycorp.com/v1", model: "gpt-4o-mini", keyMask: "••••••••2d77", keyTail: "2d77", egress: true, storage: "仅环境变量 OPC_MODEL_KEY", budget: 3.1, calls: 41, latency: 0 },
+    { id: "p2", name: "自建中转", type: "OpenAI 兼容", host: "api.mycorp.com", desc: "自建中转网关 · 支持全部 OpenAI 兼容模型", models: 5, enabled: false, state: "未启用", baseUrl: "https://api.mycorp.com/v1", model: "gpt-4o-mini", keyMask: "••••••••2d77", keyTail: "2d77", egress: true, storage: "原型示例 · 不写入后端", budget: 3.1, calls: 41, latency: 0 },
     { id: "p3", name: "备用 · 通义", type: "OpenAI 兼容", host: "dashscope.aliyuncs.com", desc: "备用通道 · 主通道故障时自动接管", models: 3, enabled: false, state: "未启用", baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen-plus", keyMask: "••••••••91aa", keyTail: "91aa", egress: true, storage: "已安全存储（Windows 凭据 · DPAPI）", budget: 0.8, calls: 12, latency: 0 },
     { id: "p4", name: "OpenAI", type: "OpenAI 兼容", host: "api.openai.com", desc: "OpenAI 的 GPT 系列模型", models: 6, enabled: false, state: "未启用", baseUrl: "https://api.openai.com/v1", model: "gpt-4o", keyMask: "", keyTail: "", egress: true, storage: "未配置密钥", budget: 0, calls: 0, latency: 0 }
   ],

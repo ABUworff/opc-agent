@@ -43,6 +43,8 @@ import { fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const appRoot = path.resolve(here, '..');
+/** 版本号唯一来源：桩健康响应也读 app/package.json，避免与真实后端版本漂移。 */
+const APP_VERSION = JSON.parse(fs.readFileSync(path.join(appRoot, 'package.json'), 'utf8')).version;
 const frontendRoot = path.join(appRoot, 'packages/frontend');
 const node = process.execPath;
 const electronExe = path.join(appRoot, 'node_modules/electron/dist/electron.exe');
@@ -279,7 +281,7 @@ function startStubBackend() {
     if (p === '/__log') { log.pop(); return send(res, 200, { entries: log }); }
     if (ctl.offline) return fail(res, 503, 'E_BRIDGE_UNREACHABLE', '后端不可用（smoke 注入）');
 
-    if (p === '/api/health') return send(res, 200, { ok: true, version: '0.2.0', service: 'opc-agent-backend' });
+    if (p === '/api/health') return send(res, 200, { ok: true, version: APP_VERSION, service: 'opc-agent-backend' });
     if (p === '/api/sessions') return send(res, 200, { sessions: [] });
 
     if (p === '/api/platform/events') {

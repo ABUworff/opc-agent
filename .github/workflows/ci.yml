@@ -1,6 +1,6 @@
 name: CI
 
-# 目的：每次改动都证明三端能编译、工具层 17 套真实后端 smoke 全绿。
+# 目的：每次改动都证明三端能编译、shared 的 dist 能构建、工具层 18 套真实后端 smoke 全绿。
 # Windows 是主平台（打包产物、路径语义、Electron 都以 Windows 为准）；
 # ubuntu-latest 一起跑，是为了尽早发现跨平台假设（路径分隔符、大小写敏感、CRLF）。
 # ubuntu 不需要额外装构建工具：better-sqlite3 13.2.0 的 npm 包里自带
@@ -49,5 +49,11 @@ jobs:
       - name: Typecheck (shared / backend / frontend)
         run: npm run typecheck
 
-      - name: Smoke (17-suite tool layer)
+      # smoke 里的后端/脚本 import '@opc-agent/shared' 解析到 packages/shared/dist，
+      # 而 dist 被 .gitignore 覆盖、npm ci 不会构建它（typecheck 只 --noEmit）。
+      # 少了这一步，smoke 会在模块解析阶段全挂 ERR_MODULE_NOT_FOUND，与业务无关。
+      - name: Build shared (smokes import @opc-agent/shared from dist)
+        run: npm run build -w @opc-agent/shared
+
+      - name: Smoke (18-suite tool layer)
         run: npm run smoke:tool-layer

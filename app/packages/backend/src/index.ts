@@ -9,8 +9,8 @@ import { fileURLToPath } from 'node:url';
 import { initDb, closeDb } from './data/db.js';
 import { loadTools, toolNames } from './tools/registry.js';
 import { handleRequest } from './api/routes.js';
-
-const VERSION = '0.2.0';
+// 版本号单一事实源：app/package.json（打包时由 build-backend-exe 注入，开发态读文件一次）。
+import { VERSION, VERSION_SOURCE } from './version.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = path.resolve(__dirname, '..', '..', '..');
 const IS_PACKAGED = Boolean((process as unknown as { pkg?: unknown }).pkg);
@@ -33,6 +33,12 @@ const HOST = process.env.OPC_HOST ?? '127.0.0.1';
 async function main(): Promise<void> {
   initDb(DATA_ROOT);
 
+  // 设置页写接口的本机一次性令牌：启动时生成，落 <dataRoot>/local-token 给 Electron 主进程读，
+  // 进程重启即失效。日志只打路径，绝不打令牌本身。
+  const { ensureLocalToken, LOCAL_TOKEN_HEADER: tokenHeader } = await import('./api/local-token.js');
+  const localToken = ensureLocalToken(DATA_ROOT);
+  console.log(`[backend] local-token file=${localToken.file} (写接口需要 ${tokenHeader} 头，重启即失效)`);
+
   // registry 扫描 src/tools 下的分片目录（dev 用 .ts，build 用 .js）
   const toolsDir = path.join(__dirname, 'tools');
   await loadTools(toolsDir);
@@ -49,6 +55,11 @@ async function main(): Promise<void> {
   }
 
   // 模型选择：真实 OpenAI 兼容端点可用则启用；否则显式降级为 fake（不静默）。
+  // 顺序按 owner 要求：先把密钥读出来（DPAPI 解密一次），再用它构造模型；解密失败只降级不崩。
+  const keyStore = (await import('./agents/model/config-store.js')).getKeyStore();
+  const hasKey = keyStore.get() !== null;
+  console.log(`[backend] keystore = ${keyStore.kind}${hasKey ? '' : ' (未配置密钥)'}`
+    + `${keyStore.degradeReason ? ` (降级: ${keyStore.degradeReason})` : ''}`);
   const { activeModel } = await import('./agents/model/index.js');
   const active = activeModel();
   if (active.semantic) {
@@ -133,7 +144,7 @@ async function main(): Promise<void> {
   server.headersTimeout = 66_000;
 
   server.listen(PORT, HOST, () => {
-    console.log(`[backend] opc-agent v${VERSION} listening on http://${HOST}:${PORT}`);
+    console.log(`[backend] opc-agent v${VERSION} listening on http://${HOST}:${PORT} (version source=${VERSION_SOURCE})`);
     console.log(`[backend] dataRoot=${DATA_ROOT}`);
     console.log(`[backend] tools=${toolNames().join(', ')}`);
   });

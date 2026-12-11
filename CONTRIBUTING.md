@@ -38,8 +38,14 @@ npm run dev            # 后端 :4317 + 构建前端 + 打开 Electron 主窗
 ```bash
 cd app
 npm run typecheck            # shared / backend / frontend 三端 tsc --noEmit
-npm run smoke:tool-layer     # 17 套真实后端 smoke，串行、任一失败即非零
+npm run smoke:tool-layer     # 18 套真实后端 smoke，串行、任一失败即非零
 ```
+
+> **dist 依赖（容易踩）**：smoke 里的后端与脚本 `import '@opc-agent/shared'` 会解析到
+> `app/packages/shared/dist`，而该目录被 `.gitignore` 覆盖、`npm ci` 不会构建它，
+> `typecheck` 也只是 `--noEmit`。所以**第一次 clone 或清理过 dist 之后**，跑 smoke 前要先跑
+> `npm run build -w @opc-agent/shared`；否则 smoke 会在模块解析阶段以 `ERR_MODULE_NOT_FOUND` 全挂
+> （这是真实缺口，不是业务失败）。CI 已经在 `typecheck` 与 `smoke` 之间加了这一步。
 
 改到对应模块时，再加跑：
 
@@ -57,7 +63,9 @@ npm run smoke:tool-layer     # 17 套真实后端 smoke，串行、任一失败�
 （两条业务链、任务/目标、部门群与群聊、记忆、待审批），默认幂等、`--reset` 只清该租户。见 [`app/docs/demo-seed.md`](app/docs/demo-seed.md)。
 它不进 CI，也不进 `smoke:all`——它需要独立 dataRoot 的后端，且会写真实文件。
 
-CI（`.github/workflows/ci.yml`）在 Windows 与 Ubuntu 上跑 `typecheck` + `smoke:tool-layer`，本地能过、CI 挂掉的情况请当成真 bug 处理，不要靠重跑碰运气。
+CI（`.github/workflows/ci.yml`）在 Windows 与 Ubuntu 上跑 `typecheck` → `build shared` → `smoke:tool-layer`。
+中间那步不能省：把 `app/packages/shared/dist` 移走后 `npm run smoke:tool-layer` 会在
+`ERR_MODULE_NOT_FOUND` 上直接失败，与业务无关。本地能过、CI 挂掉的情况请当成真 bug 处理，不要靠重跑碰运气。
 
 ## 代码风格
 

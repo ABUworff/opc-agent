@@ -15,8 +15,8 @@ import {
   resolveDataRoot,
 } from '../packages/frontend/src/main/data-root.ts';
 
-const WIN_EXE = 'C:/Users/tester/AppData/Local/opc-agent/app-0.2.0/opc-agent-frontend.exe';
-const WIN_APP = 'C:/Users/tester/AppData/Local/opc-agent/app-0.2.0/resources/app.asar';
+const WIN_EXE = 'C:/Users/tester/AppData/Local/opc-agent/app-fixture-v1/opc-agent-frontend.exe';
+const WIN_APP = 'C:/Users/tester/AppData/Local/opc-agent/app-fixture-v1/resources/app.asar';
 
 function winOptions(extra = {}) {
   return {
@@ -73,7 +73,7 @@ test('源码模式保持 app/data 与 release 运行根/data 两种旧布局', (
 
 test('Windows 安装版默认 %LOCALAPPDATA%/opc-agent/data，不落在 Program Files', () => {
   const resolved = resolveDataRoot(winOptions({
-    execPath: 'C:/Program Files/opc-agent/app-0.2.0/opc-agent-frontend.exe',
+    execPath: 'C:/Program Files/opc-agent/app-fixture-v1/opc-agent-frontend.exe',
     env: { LOCALAPPDATA: 'C:/Users/tester/AppData/Local' },
   }));
   assert.equal(resolved.mode, 'installed');
@@ -167,7 +167,7 @@ function makeTempRoot(t) {
 }
 
 function packagedInfo(root, env = {}) {
-  const programDir = path.join(root, 'program', 'app-0.2.0');
+  const programDir = path.join(root, 'program', 'app-fixture-v1');
   return getDataRootInfo({
     isPackaged: true,
     execPath: path.join(programDir, 'opc-agent-frontend.exe'),

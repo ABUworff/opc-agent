@@ -28,6 +28,8 @@ import { fileURLToPath } from 'node:url';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const appRoot = path.resolve(here, '..');
 const node = process.execPath;
+/** 版本号单一事实源：被测 exe 的 /api/health 必须与它一致（构建时由 build-backend-exe 注入）。 */
+const expectedAppVersion = JSON.parse(fs.readFileSync(path.join(appRoot, 'package.json'), 'utf8')).version;
 
 function parseArgs(argv) {
   const options = {
@@ -219,6 +221,12 @@ async function startBackend(expectedAdapter = 'relay-mcp', envExtra = {}) {
   });
 
   const health = await waitForHealth();
+  // 版本号唯一来源校验：exe 里的版本必须等于 app/package.json（注入没生效会报 0.0.0-unknown）。
+  if (health.version !== expectedAppVersion) {
+    throw new Error(`打包后端版本与 app/package.json 不一致：health=${health.version} package.json=${expectedAppVersion}`
+      + '（检查 build-backend-exe 的 esbuild define 注入）');
+  }
+  result.health_version = health.version;
   // 校验日志里的 dataRoot 与本次实际注入的一致（模型验证会换成独立 dataRoot）。
   const expectedDataRoot = envExtra.OPC_DATA_DIR ?? dataDir;
   if (!currentLog.includes(`[backend] dataRoot=${expectedDataRoot}`)) {
