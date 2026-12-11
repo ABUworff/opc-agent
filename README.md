@@ -28,6 +28,8 @@ node -v                 # 需要 v22.19.0 及以上
 cd app
 
 # 1) 安装依赖（按 app/package-lock.json 固定版本，lockfileVersion 3）
+#    首次安装需要联网：会下载 Electron 45.2.2 二进制（约 120MB），
+#    走 app/.npmrc 里配的 npmmirror 镜像；离线环境装不全。
 npm ci
 
 # 2) 类型检查：shared / backend / frontend 三端 tsc --noEmit

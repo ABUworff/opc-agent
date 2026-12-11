@@ -6,6 +6,8 @@ name: CI
 # ubuntu 不需要额外装构建工具：better-sqlite3 13.2.0 的 npm 包里自带
 # prebuilds/linux-x64.node，且没有 install 脚本，不会触发 node-gyp；
 # 工具层 smoke 用的是 0 号临时端口，也不依赖任何 Windows 专有命令。
+# 也就是说 ubuntu 作业依赖的是 better-sqlite3 的预编译包（而不是本机编译）：
+# 若首次跑就失败，先确认是不是这一步，然后直接砍成只留 windows-latest。
 
 on:
   push:
