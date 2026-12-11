@@ -11,9 +11,11 @@
  * - 审批不能兑换任意命令执行：批准过的 `node -e` 依旧 E_COMMAND_ARGS_NOT_ALLOWED
  *
  * 验收范围：**只有 node 通道**（`.mjs` 脚本经 `node <script> <args>`）。
- * `.ps1`（`pwsh -NoProfile -NonInteractive -File`）**未在真机 pwsh 验收**（本机无 PowerShell 7，
- * 只有 Windows PowerShell 5.1；与执行策略无关），本脚本只覆盖 `.ps1` 的两件事：
+ * `.ps1`（`pwsh -NoProfile -NonInteractive -File`）**未在真机 pwsh 验收**，本脚本只覆盖 `.ps1` 的两件事：
  * 非法声明不建审批、命令缺失明确报 E_COMMAND_NOT_FOUND。任何报告里都不得写成“已支持 .ps1”。
+ * 未真机验收的原因是两件事叠加：本机没有 PowerShell 7（`pwsh` 不在 PATH），
+ * 且 Windows PowerShell 5.1 的默认执行策略是 Restricted（`.ps1` 默认无法加载）。
+ * 两者都要查：只装 pwsh 能解决前者，不解决后者。
  *
  * 运行：node --import tsx scripts/smoke-pwsh-project.mjs（app 目录）
  */
