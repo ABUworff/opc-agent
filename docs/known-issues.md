@@ -54,6 +54,16 @@
 **R3 亮色不彻底**：真正要改的只有三处——亮色主题的 `--rail` 变量整套、`.ib:hover` 写死的 `rgba(255,255,255,.07)`、`.ib.on` 写死的纯白字。
 其余硬编码已全量核对：`styles.css` 主题块外 9 处、`platform.css` 6 处；底图与 3D 场景**恒暗是设计决定**，`platform.css` 那 6 处是 `var(--x, 兜底)` 形式，均不改。
 
+### 一-E、暂停中、未合入的改动（恢复前必须处理）
+
+R4 面板搬移那批工作区改动（分支 `feat/main-window-real-data`，未提交、未合入）里有一处**必须回退或兼容**的问题：
+
+- worker 把 `platform.js` 里的 localStorage 键 `opc-live-tenant` / `opc-live-session` 改名为 `opc-real-tenant` / `opc-real-session`。
+- 后果：**已安装版用户此前保存的租户/会话选择会读不到**，静默回落到 `local` 或空。这不是命名问题，是兼容性回归。
+- 恢复这批工作时必须二选一：回退改名，或**同时读写旧键**做兼容；并且恢复「`platform.js` 一行不动」的约束（除经批准的改动）。
+
+对应 WIP 证据：`E:/opc-agent-archive/wip/item25-r4-wip.patch`（91,559 B，sha256 `78ac3cdb…`）。
+
 ## 二、已修复（本轮及之前，留档避免重犯）
 
 | # | 问题 | 根因 | 修复 |
