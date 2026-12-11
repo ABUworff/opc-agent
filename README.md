@@ -131,7 +131,7 @@ npm run dev
 
 👉 **入口：开一个 [部署咨询 Issue](https://github.com/ABUworff/opc-agent/issues/new?template=deployment-request.yml)**（表单会问行业、团队规模、最耗时的环节、预算档；不要贴密钥）。
 
-> 说明：目前只走 GitHub Issue，没有公开私人联系方式。会在 2 个工作日内回复。
+> 也可以直接发邮件：**kaolanglao@gmail.com**（商务咨询用；请勿在邮件里附 API Key 或客户敏感数据）。会在 2 个工作日内回复。
 
 ## 许可证
 
@@ -155,4 +155,4 @@ npm run dev
 
 Quick start: `cd app && npm ci && npm run typecheck && npm run smoke:tool-layer && npm run dev`. License: MIT.
 
-Commercial help with deployment and hands-on rollout is available — see [`SECURITY.md`](SECURITY.md) or open an issue.
+Commercial help with deployment and hands-on rollout is available — open a [deployment request](https://github.com/ABUworff/opc-agent/issues/new?template=deployment-request.yml) or email **kaolanglao@gmail.com**.
