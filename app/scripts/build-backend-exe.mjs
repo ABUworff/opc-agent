@@ -167,7 +167,7 @@ if (!fs.existsSync(nativeAddon)) {
 
 const manifest = {
   name: 'opc-agent-backend',
-  version: '0.2.0',
+  version: '0.3.0',
   private: true,
   type: 'module',
   main: 'index.js',

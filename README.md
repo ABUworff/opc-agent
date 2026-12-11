@@ -28,6 +28,8 @@ node -v                 # 需要 v22.19.0 及以上
 cd app
 
 # 1) 安装依赖（按 app/package-lock.json 固定版本，lockfileVersion 3）
+#    首次安装需要联网：会下载 Electron 45.2.2 二进制（约 120MB），
+#    走 app/.npmrc 里配的 npmmirror 镜像；离线环境装不全。
 npm ci
 
 # 2) 类型检查：shared / backend / frontend 三端 tsc --noEmit
@@ -86,12 +88,13 @@ npm run dev
 - **没有代码签名。** 自己打包出来的安装包双击会触发 SmartScreen「未知发布者」。请校验 sha256 后再安装，见 [`SECURITY.md`](SECURITY.md)。
 - **没在干净无 Node 的机器上验证过。** 目前只在开发机上验过源码模式与打包形态；`app/release/installers/` 里是历史旧包（早于当前后端），不要拿来当发布物。
 - **发布闭环没走完**：Squirrel 的安装/升级/卸载、干净虚拟机验收、签名仍在待办里（见 [`HANDOFF.md`](HANDOFF.md) §19）。
-- **首屏截图还没拍**：截图需要带脱敏演示数据的 demo 租户，这一批还没做，所以本 README 暂时不放界面图。
+- **首屏截图还没拍**：截图需要带脱敏演示数据的 demo 租户。灌数据脚本已经有了（`npm run seed:demo`，见 [`app/docs/demo-seed.md`](app/docs/demo-seed.md)），README 里的界面图还等实拍。
 - **CU 真桌面后端默认关闭**：不开 `native` feature 时 CU 走的是内存假桌面。
 
 ## 文档
 
 - [`app/docs/api-contract.md`](app/docs/api-contract.md) — 平台 API 契约（写接口、错误码、分页）
+- [`app/docs/demo-seed.md`](app/docs/demo-seed.md) — demo 数据灌入：起隔离后端、灌数据、清理、自检与截图建议
 - [`app/docs/model-integration.md`](app/docs/model-integration.md) — 接入真实 OpenAI 兼容模型，以及未配置时的降级行为
 - [`HANDOFF.md`](HANDOFF.md) — 工程手册：现状基线、smoke 矩阵、未闭环清单
 - [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md) — 第三方依赖、字体与素材的许可与来源
