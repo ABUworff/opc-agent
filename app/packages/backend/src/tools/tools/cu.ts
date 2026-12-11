@@ -29,8 +29,12 @@ interface Out {
   dry_run?: boolean;
 }
 
-/** 只读 op 集合：readonly 权限下仅允许这些 */
-const READONLY_OPS = new Set<CuOp>(['observe', 'screenshot']);
+/**
+ * 只读 op 集合：readonly 权限下仅允许这些。
+ * screenshot 不在其中——截整屏会把桌面/其他窗口内容整个暴露出去，属于敏感操作，
+ * 必须与 click/type 走同一套审批门（越权截屏的代价不可逆，事后无法收回）。
+ */
+const READONLY_OPS = new Set<CuOp>(['observe']);
 const VALID_PERMISSIONS = new Set<CuPermission>(['disabled', 'readonly', 'manual', 'auto']);
 
 /** 本次会话默认权限（manual）；生产可从环境变量/策略覆盖 */
@@ -70,6 +74,8 @@ export const tool: ToolDefinition<In, Out> = {
   retryable: false,
   risk: 'high', sideEffects: 'execution', idempotent: false, approval: 'policy',
   exposures: ['agent', 'http', 'internal'], timeoutMs: 90_000,
+  // 截图与 click/type 同级：进入审批门。批准后由统一执行器的审批认领保证「只执行一次」，
+  // 重复重放被拒（completed/failed 的审批不再可执行）。
   needsApproval: (input) => !READONLY_OPS.has(input.op),
   run: async (input, ctx) => {
     const adapter = getCuAdapter();
@@ -81,16 +87,19 @@ export const tool: ToolDefinition<In, Out> = {
     const permission = rank[requested] > rank[granted] ? granted : requested;
 
     // 1. 急停优先（适配器进程状态 + 数据库持久化全局/会话急停）
+    //    急停先于权限与执行，也先于任何桌面状态读取：停就是停，包括截图。
     if (adapter.isStopped() || isStopped(ctx.tenantId, ctx.sessionId)) throw new Error('E_STOPPED: CU 已急停，需显式恢复');
     // 2. 能力校验：relay-cu 没有 window/clipboard，必须显式失败，不能落回 observe 冒充成功
     assertCuOpSupported(input.op);
-    // 3. 权限四级
+    // 3. 权限四级。screenshot 按敏感 op 处理，readonly 下与 click/type 一样直接拒绝：
+    //    截整屏会把桌面内容整体外泄，光靠「只读」标签不能作为免审批理由。
     if (permission === 'disabled') throw new Error('E_PERMISSION_DENIED: CU 已禁用');
     if (permission === 'readonly' && !READONLY_OPS.has(input.op)) {
       throw new Error(`E_PERMISSION_DENIED: readonly 权限不允许 op=${input.op}`);
     }
 
-    // 4. 执行：写类 op（manual/auto）需要批准；这里由 adapter 层落实审批语义。
+    // 4. 执行：非只读 op（含 screenshot）在 manual 下需要批准（审批门在 invoke 层）；
+    //    auto 下不需批准但仍受急停/权限/adapter 约束。
     //    窗口围栏不再预先 observe——那会推进快照、让 op 的旧 ref 全部 StaleRef。
     //    改为执行后用结果里的窗口校验（relay Observation 的 elements[role=window]）。
     const response = await adapter.execute({
@@ -109,7 +118,8 @@ export const tool: ToolDefinition<In, Out> = {
     const kind: CuAdapterKind = response.adapter ?? (adapter.name === 'mock' ? 'mock' : 'relay-mcp');
     const dryRun = response.dryRun === true || kind === 'mock';
     if (kind === 'mock' && !READONLY_OPS.has(input.op)) {
-      // 兜底：任何 adapter 自称 mock 却对写类 op 返回了结果，都按不可用处理（绝不放行假成功）。
+      // 兜底：任何 adapter 自称 mock 却对非只读 op（含 screenshot）返回了结果，
+      // 都按不可用处理——绝不返回假截图、假成功。
       throw new Error(`E_CU_UNAVAILABLE: op=${input.op} 在 mock adapter 下不允许返回成功结果`);
     }
     return {
