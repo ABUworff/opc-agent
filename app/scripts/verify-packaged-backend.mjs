@@ -603,4 +603,11 @@ try {
     result.native_addon_files ||= [];
     fs.writeFileSync(resultFile, JSON.stringify(result, null, 2));
   } catch {}
+  // 成功才清理：失败时保留现场供排查（runtime/ data/ logs/ native-cache/ 是唯一证据，
+  // release 里的 verify.json 只有摘要，替代不了）。判断放在 stopBackend() 之后，因为它可能把 exitCode 置 1。
+  if (process.exitCode !== 1 && result.ok === true) {
+    try { fs.rmSync(verificationRoot, { recursive: true, force: true }); } catch { /* 临时目录清理由 OS 兜底 */ }
+  } else {
+    console.error(`[verify-exe] 现场保留：${verificationRoot}`);
+  }
 }

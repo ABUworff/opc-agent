@@ -630,4 +630,8 @@ try {
   }
   hb.stopHeartbeatScheduler(); wait.stopWaitExpiryScheduler();
   console.log(`\n[smoke-wait-heartbeat] ${passed} passed`);
-} finally { closeDb(); }
+} finally {
+  closeDb();
+  // crashRoot 已在其内层 finally 清理；这里补主 dataRoot（必须在 closeDb 之后，SQLite 句柄未释放时删目录会失败）。
+  try { fs.rmSync(dataRoot, { recursive: true, force: true }); } catch { /* 临时目录清理由 OS 兜底 */ }
+}

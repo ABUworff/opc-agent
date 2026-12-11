@@ -636,4 +636,5 @@ try {
 } finally {
   await new Promise((resolve) => server.close(resolve));
   try { dbmod.closeDb(); } catch { /* 关闭失败不掩盖真实断言结果 */ }
+  try { fs.rmSync(dataRoot, { recursive: true, force: true }); } catch { /* 临时目录清理由 OS 兜底 */ }
 }

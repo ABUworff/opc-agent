@@ -50,4 +50,7 @@ try {
   const duplicate2 = await loop.startAgentRun({ tenantId: tenant, agentId: agent, input: '查询身份', model, idempotencyKey: 'same-run' });
   assert.equal(duplicate.run_id, duplicate2.run_id); ok('相同 idempotency_key 返回同一 run');
   console.log(`\n[smoke-agent-loop] ${passed} passed`);
-} finally { closeDb(); }
+} finally {
+  closeDb();
+  try { fs.rmSync(dataRoot, { recursive: true, force: true }); } catch { /* 临时目录清理由 OS 兜底 */ }
+}

@@ -199,4 +199,5 @@ try {
   console.log(`\n[smoke-cu-policy] ${passed} passed`);
 } finally {
   closeDb();
+  try { fs.rmSync(dataRoot, { recursive: true, force: true }); } catch { /* 临时目录清理由 OS 兜底 */ }
 }
