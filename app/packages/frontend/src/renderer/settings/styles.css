@@ -425,3 +425,47 @@ input:focus,select:focus{outline:none}
 .conn.bad{color:#D76A53}
 .nav-foot{flex-wrap:wrap;row-gap:4px}
 .nav-hint{flex:0 0 100%;font-size:10.5px;line-height:1.5;color:var(--ink-3);opacity:.85}
+
+/* ══════════ 未接后端标注（原型示例数据）══════════ */
+/* 胶囊：文字「未接后端」必须可见，颜色只做辅助 */
+.unwired-pill{flex:none;gap:5px}
+.unwired-pill::before{content:"";width:5px;height:5px;border-radius:50%;background:currentColor;flex:none}
+
+/* 行级：只把控件置灰，标题与说明保持原对比度 */
+.is-unwired .row-title{display:inline}
+.is-unwired .row-label>.unwired-pill{margin-left:8px;vertical-align:2px}
+.is-unwired .row-ctl{opacity:.55}
+.unwired-fact{display:inline-flex;align-items:center;margin-left:8px;font-size:11px;color:var(--warn);border-bottom:1px dotted currentColor;vertical-align:2px;cursor:help}
+
+/* 区块级：整块数据都是原型示例 */
+.block-unwired{width:100%}
+.block-bar{display:flex;align-items:center;gap:8px;padding:6px 10px;margin-bottom:var(--sp-2);border:1px dashed var(--line-strong);border-radius:var(--r-s);font-size:11.5px;line-height:1.55;color:var(--ink-2)}
+
+/* 页面级：当前 tab 里没有任何真接后端的行 */
+.page-banner{display:flex;align-items:flex-start;gap:10px;padding:10px 12px;margin-bottom:var(--sp-4);border:1px solid var(--line);border-left:3px solid var(--warn);border-radius:var(--r-s);background:var(--warn-soft)}
+.pb-txt{display:flex;flex-direction:column;gap:3px;font-size:12px;line-height:1.5;color:var(--ink)}
+.pb-sub{font-size:11px;color:var(--ink-2)}
+
+/* 含标注行的面板放开裁切，否则纯 CSS tooltip 会被 overflow:hidden 吃掉；
+   首尾行补回圆角，hover 底色不会跑出面板边框 */
+.panel.has-unwired{overflow:visible}
+.panel.has-unwired>.row:first-child{border-top-left-radius:var(--r-m);border-top-right-radius:var(--r-m)}
+.panel.has-unwired>.row:last-child{border-bottom-left-radius:var(--r-m);border-bottom-right-radius:var(--r-m)}
+
+/* 说明浮层：纯 CSS（::after + content:attr(data-tip)），不引浮层组件 */
+.unwired-pill,.unwired-fact{position:relative}
+.unwired-pill::after,.unwired-fact::after{
+  content:attr(data-tip);position:absolute;left:0;top:calc(100% + 8px);z-index:30;
+  width:max-content;max-width:320px;padding:8px 10px;border-radius:var(--r-s);
+  border:1px solid var(--line-strong);background:var(--raised);color:var(--ink);
+  box-shadow:var(--shadow-s);font-size:11.5px;font-weight:400;line-height:1.55;
+  white-space:normal;text-align:left;
+  opacity:0;visibility:hidden;pointer-events:none;
+}
+.is-unwired:hover .unwired-pill::after,
+.is-unwired:focus-within .unwired-pill::after,
+.is-unwired:hover .unwired-fact::after,
+.is-unwired:focus-within .unwired-fact::after,
+.block-unwired:hover .unwired-pill::after,
+.block-unwired:focus-within .unwired-pill::after,
+.page-banner:hover .unwired-pill::after{opacity:1;visibility:visible}

@@ -90,8 +90,9 @@
   var statusEl, statusText;
   function setStatus(kind, text) {
     statusEl.dataset.state = kind;
-    /* 这些控制项目前只在本机生效，尚未接后端持久化 —— 状态胶囊如实写明 */
-    statusText.textContent = text || (kind === "saving" ? "保存中…" : kind === "saved" ? "已保存到本机" : kind === "error" ? "保存失败，已回滚" : "本机偏好 · 未接后端");
+    /* 这些控制项目前只在本机生效，尚未接后端持久化 —— 状态胶囊如实写明；
+       改动之后也停在这句话上，不假装已保存到服务端 */
+    statusText.textContent = text || (kind === "saving" ? "保存中…" : kind === "error" ? "保存失败，已回滚" : "本机偏好 · 未接后端");
   }
   function toast(msg, kind) {
     var t = $("#toast");
@@ -185,6 +186,7 @@
     var el = buildControl(row, path, value);
     ctl.innerHTML = "";
     ctl.appendChild(el);
+    if (!isWired(path)) markAriaDisabled(ctl);
   }
 
 
@@ -478,23 +480,77 @@
     return wrap.firstChild && wrap.childNodes.length === 1 ? wrap.firstChild : wrap;
   }
 
+  /* ── 未接后端标注 ──
+     只有白名单里的设置行真的接到了后端：主题、缩放走 opcSettings，
+     数据目录显示后端 health() 返回的真实落盘位置。其余都是原型示例数据。 */
+  var WIRED_PATHS = { "ui.theme": 1, "ui.zoom": 1, "general.dataDir": 1 };
+  var UNWIRED_TIP = "这一项还没接后端：现在显示的是原型示例数据，改动只在本机生效，不会保存到服务端。";
+  /* 看起来像「已验证结论」的示例数据：tooltip 里单独点名，避免被当成真实状态 */
+  var FACT_TIP = {
+    "security.keyStatus": "密钥存储方案尚未确定，此处为原型示例。",
+    "security.egressWho": "外发端点尚未确认，此处为原型示例。",
+    "skills.sbNet": "沙箱域名白名单未接后端，此处为原型示例。",
+    "security.loopback": "接口安全状态未接后端，此处为原型示例。",
+    "security.origin": "接口安全状态未接后端，此处为原型示例。",
+    "security.tokenState": "接口安全状态未接后端，此处为原型示例。"
+  };
+  function isWired(path) { return WIRED_PATHS[path] === 1; }
+  function factTip(path) {
+    if (FACT_TIP[path]) return FACT_TIP[path];
+    if (/\.store$/.test(path)) return "密钥存储方案尚未确定，此处为原型示例。";
+    return "";
+  }
+  function tipFor(path) { return UNWIRED_TIP + (factTip(path) || ""); }
+  /* 胶囊：文字「未接后端」必须可见，颜色只做辅助 */
+  function unwiredPill(path) {
+    var p = h("span", "pill warn unwired-pill", "未接后端");
+    p.setAttribute("data-tip", path ? tipFor(path) : UNWIRED_TIP);
+    p.title = path ? tipFor(path) : UNWIRED_TIP;
+    p.addEventListener("click", function (e) { e.stopPropagation(); });
+    return p;
+  }
+  /* 断言安全事实的假数据：在胶囊旁补一句「示例数据，非真实状态」 */
+  function factNote(path) {
+    var f = factTip(path);
+    if (!f) return null;
+    var n = h("span", "unwired-fact", "示例数据，非真实状态");
+    n.setAttribute("data-tip", tipFor(path));
+    n.title = tipFor(path);
+    n.addEventListener("click", function (e) { e.stopPropagation(); });
+    return n;
+  }
+  /* 原型要继续可操作、键盘要继续可达：只声明 aria-disabled，不加 disabled */
+  function markAriaDisabled(scope) {
+    scope.setAttribute("aria-disabled", "true");
+    $$("button,input,select,textarea,[role='switch']", scope).forEach(function (el) {
+      el.setAttribute("aria-disabled", "true");
+    });
+  }
+
   /* ── 行渲染 ── */
   function renderRow(row, page) {
     var path = regPath(page.id, row.id);
     REG[path] = row;
     if (!(path in DEFAULTS)) DEFAULTS[path] = row.v;
-    var r = h("div", "row");
+    var unwired = !isWired(path);
+    var r = h("div", "row" + (unwired ? " is-unwired" : ""));
     r.dataset.row = row.id;
     r.dataset.path = path;
     var main = h("div", "row-main");
     var label = h("div", "row-label");
     var title = h("span", "row-title", row.label);
     label.appendChild(title);
+    if (unwired) {
+      label.appendChild(unwiredPill(path));
+      var fnote = factNote(path);
+      if (fnote) label.appendChild(fnote);
+    }
     if (row.desc) label.appendChild(h("span", "row-desc", row.desc));
     main.appendChild(label);
     var ctl = h("div", "row-ctl");
     var ctrl = buildControl(row, path);
     ctl.appendChild(ctrl);
+    if (unwired) markAriaDisabled(ctl);
     main.appendChild(ctl);
     r.appendChild(main);
     if (row.t === "switch") {
@@ -621,6 +677,32 @@
   }
 
   /* ── 页面 ── */
+  /* 当前 tab 里没有任何白名单行 → 整页都是原型示例数据 */
+  function tabHasWiredRow(p) {
+    return tabSections(p).some(function (sec) {
+      return (sec.rows || []).some(function (row) {
+        return !!(row.id && isWired(regPath(p.id, row.id)));
+      });
+    });
+  }
+  /* 这个 tab 顶部有真实模型面板（model-panel.js）：横幅不能再说「整页都是原型」 */
+  function tabHasRealPanel(p) {
+    if (!window.OPC_MODEL_PANEL) return false;
+    return tabSections(p).some(function (sec) {
+      return (sec.rows || []).some(function (row) {
+        return row.t === "custom" && row.kind === "providers";
+      });
+    });
+  }
+  function pageBanner() {
+    var b = h("div", "page-banner");
+    b.appendChild(unwiredPill(null));
+    var txt = h("div", "pb-txt");
+    txt.appendChild(h("span", null, UNWIRED_TIP));
+    txt.appendChild(h("span", "pb-sub", "原型示例数据，改动只在本机生效"));
+    b.appendChild(txt);
+    return b;
+  }
   function renderPage() {
     var p = pageById(S.page);
     if (!p) return;
@@ -644,6 +726,7 @@
     }
     var body = $("#pageBody");
     body.innerHTML = "";
+    if (!tabHasWiredRow(p) && !tabHasRealPanel(p)) body.appendChild(pageBanner());
     tabSections(p).forEach(function (sec) {
       var s = h("div", "sec");
       if (sec.t) {
@@ -668,6 +751,10 @@
         }
       });
       body.appendChild(s);
+    });
+    /* 含标注行的面板放开裁切，让纯 CSS tooltip 不被 overflow:hidden 吃掉 */
+    $$(".panel", body).forEach(function (panel) {
+      if (panel.querySelector(".is-unwired")) panel.classList.add("has-unwired");
     });
     Object.keys(NOTE).forEach(function (p) { paintNote(p); });
     syncHeadHeight();
@@ -1039,7 +1126,18 @@
     var st = stateBlock(kind);
     if (st) return st;
     var fn = CUSTOM[kind];
-    return fn ? fn(p) : h("div");
+    if (!fn) return h("div");
+    var content = fn(p);
+    /* providers 自己把「真实模型面板 / 原型区」分开，标注只包原型区（见 CUSTOM.providers） */
+    if (kind === "providers") return content;
+    /* 区块级标注：整块数据都是原型示例，顶部一行胶囊 + 说明 */
+    var box = h("div", "block-unwired");
+    var bar = h("div", "block-bar");
+    bar.appendChild(unwiredPill(null));
+    bar.appendChild(h("span", "bb-txt", UNWIRED_TIP));
+    box.appendChild(bar);
+    box.appendChild(content);
+    return box;
   }
 
   var CUSTOM = {};
@@ -1443,26 +1541,6 @@
     S.provList.forEach(function (pr) { if (pr.id === S.prov) cur = pr; });
     if (!cur) cur = S.provList[0];
     var detail = h("div", "prov-detail");
-    /* 真实模型配置面板（后端状态 + 保存/测试/清除）：真实值优先，放在原型区之上。 */
-    if (window.OPC_MODEL_PANEL) {
-      var realCtx = {
-        rerender: function () { renderPage(); },
-        toast: toast,
-        setStatus: setStatus,
-        confirm: confirmModal,
-      };
-      var realHost = h("div");
-      realHost.id = "modelRealPanel";
-      realHost.appendChild(window.OPC_MODEL_PANEL.render(realCtx));
-      detail.appendChild(realHost);
-      window.OPC_MODEL_PANEL.ensureLoaded(realCtx);
-    }
-    var protoDivider = h("div", "sec");
-    var protoTitle = h("div", "sec-title");
-    protoTitle.appendChild(h("span", null, "服务商列表（界面原型 · 未接后端）"));
-    protoTitle.appendChild(h("span", "muted", "下面这一块仍是设计示例，不写入后端"));
-    protoDivider.appendChild(protoTitle);
-    detail.appendChild(protoDivider);
     var head = h("div", "prov-dhead");
     var hl = h("div");
     var h3 = h("h3", null, cur.name);
@@ -1506,6 +1584,10 @@
       var main = h("div", "row-main");
       var lab = h("div", "row-label");
       lab.appendChild(h("span", "row-title", row.label));
+      if (/\.store$/.test(row.id)) {
+        var storeNote = factNote(path);
+        if (storeNote) lab.appendChild(storeNote);
+      }
       if (row.desc) lab.appendChild(h("span", "row-desc", row.desc));
       main.appendChild(lab);
       var ctl = h("div", "row-ctl");
@@ -1520,7 +1602,31 @@
     wrap.appendChild(detail);
     var epath = regPath("providers", cur.id + ".egress");
     if (getVal(epath) === false) NOTE[epath] = { text: "未允许内容外发：真实请求会被拦截，语义判断不会执行（已回退 fake）", cls: "warn" };
-    return wrap;
+
+    /* 真实模型配置面板（后端状态 + 保存/测试/清除）：真实值优先，放在原型区之上；
+       标注只包原型区，真实面板不进 .block-unwired。 */
+    var box = h("div");
+    if (window.OPC_MODEL_PANEL) {
+      var realCtx = {
+        rerender: function () { renderPage(); },
+        toast: toast,
+        setStatus: setStatus,
+        confirm: confirmModal,
+      };
+      var realHost = h("div");
+      realHost.id = "modelRealPanel";
+      realHost.appendChild(window.OPC_MODEL_PANEL.render(realCtx));
+      box.appendChild(realHost);
+      window.OPC_MODEL_PANEL.ensureLoaded(realCtx);
+    }
+    var proto = h("div", "block-unwired");
+    var protoBar = h("div", "block-bar");
+    protoBar.appendChild(unwiredPill());
+    protoBar.appendChild(h("span", "bb-txt", UNWIRED_TIP));
+    proto.appendChild(protoBar);
+    proto.appendChild(wrap);
+    box.appendChild(proto);
+    return box;
   };
 
   CUSTOM.usage = function () {
@@ -1784,6 +1890,7 @@
   function init() {
     statusEl = $("#status");
     statusText = $("#statusText");
+    setStatus("idle");
     searchPop = $("#searchPop");
     $("#tbMark").innerHTML = '<img src="../assets/brand/opc-agent-mark-bar.svg" width="18" height="18" alt="">';
     var q = $("#q");

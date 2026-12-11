@@ -454,12 +454,6 @@
       + "keys/model-key.bin，不写进 model-config.json。";
     panel.appendChild(foot);
 
-    /* ── 原型区域分隔（下面的服务商列表仍是界面原型） ── */
-    var protoNote = h("div", "row-note");
-    protoNote.style.marginTop = "4px";
-    protoNote.textContent = "以下服务商列表仍为界面原型示例（不写入后端）；真实配置请用上面的「编辑并保存」。";
-    panel.appendChild(protoNote);
-
     sec.appendChild(panel);
     return sec;
   }
