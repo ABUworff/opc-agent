@@ -17,6 +17,10 @@
  * 10. 切换视图前面板高度重算；切换前 Page.bringToFront 并确认 document.visibilityState=visible，
  *     hidden 文档不应触发 View Transition 异常（全程零异常断言不放宽）。
  * 11. dev.mjs 冷启动：后端就绪后构建并拉起 Electron，且不再向任何 renderer 端口注入地址。
+ * 12. 主窗消息页主体接真实数据（/api/sessions | /api/artifacts | /api/reviews）：默认打开最近会话、
+ *     左栏有会话条目、产物卡片带复核状态；有数据时主区不再出现空态文案；产物卡片数必须等于
+ *     /api/artifacts 对该 session 返回的产物条数（接口数与 DOM 数直接比，条目也要一一对应）；
+ *     点开另一个会话显示它自己的产物/空态；加载中 / 请求失败 / 后端未连三种状态各用一段文案，不能是同一句。
  *
  * 隔离要求：独立 dataRoot、后端端口、CDP 端口与 Electron profile；不写主检出 app/data。
  * 故障注入用本地代理制造真实 HTTP 故障（500 / 非 JSON / 慢响应 / 越界路径），
@@ -174,6 +178,25 @@ async function startFaultProxy(upstream) {
       req.socket.destroy();
       return;
     }
+    // 主窗主体（真实数据）三态断言用：慢响应 / 会话列表 5xx / 会话列表连不上 / 5xx + 探针也不通
+    if (mode === 'sessions500' && url.pathname === '/api/sessions') {
+      send(500, 'application/json', JSON.stringify({ error: { code: 'E_TEST_SESSIONS_DOWN', message: '会话存储不可用' } }));
+      return;
+    }
+    if (mode === 'sessionsDown' && url.pathname === '/api/sessions') {
+      // 后端整个没起来的样子：连接直接被掐断
+      req.socket.destroy();
+      return;
+    }
+    if (mode === 'sessions500HealthDown') {
+      if (url.pathname === '/api/health') { req.socket.destroy(); return; }
+      if (url.pathname === '/api/sessions') {
+        send(500, 'application/json', JSON.stringify({ error: { code: 'E_TEST_SESSIONS_DOWN', message: '会话存储不可用' } }));
+        return;
+      }
+    }
+    // 慢到能被看见「加载中」，但必须短于桥接超时（冒烟里 OPC_REQUEST_TIMEOUT_MS=3000）
+    if (mode === 'slowSessions' && url.pathname === '/api/sessions') await sleep(1500);
     if (mode === 'slowAudit' && url.pathname === '/api/audit') await sleep(state.slowMs);
     try {
       const upstreamRes = await fetch(`${upstream}${url.pathname}${url.search}`, {
@@ -458,6 +481,109 @@ async function main() {
     }, 20_000);
     assert.equal(await cdp.eval(`document.getElementById('opc-sid').textContent`), sid, '应自动选中最近一个 session');
     ok('真实工作区自动恢复最近 session');
+
+    // ---------- 3.3 主窗主体接真实数据：左栏会话条目 + 产物卡片 + 复核状态 ----------
+    const stateOf = () => cdp.eval(`(() => {
+      const el = document.querySelector('#stream [data-live]');
+      return el ? { kind: el.dataset.live, text: el.textContent.replace(/\\s+/g, ' ').trim() } : null;
+    })()`);
+    const cardsOf = () => cdp.eval(`document.querySelectorAll('#stream [data-live-card]').length`);
+    const cardNamesOf = () => cdp.eval(`Array.from(document.querySelectorAll('#stream [data-live-card]')).map((el) => el.getAttribute('data-live-card')).sort()`);
+    const apiBase = (p) => String(p || '').split(/[\\/]/).pop();
+    // 3.1/3.2 故意制造过 200 空响应，启动那一刻的读取可能正好落在故障窗口里：先让主区重读一次再断言
+    await cdp.eval(`document.querySelector('#chatHead [data-act="live-reload"]').click()`);
+    const liveMain = await waitFor('主区真实数据就位', async () => {
+      const snap = await cdp.eval(`(() => {
+        const st = document.getElementById('stream');
+        const row = document.querySelector('#rows [data-live-sid].on');
+        return {
+          rows: document.querySelectorAll('#rows [data-live-sid]').length,
+          selected: row ? row.getAttribute('data-live-sid') : '',
+          cards: st.querySelectorAll('[data-live-card]').length,
+          text: st.textContent.replace(/\\s+/g, ' ').trim(),
+          head: document.getElementById('chatHead').textContent.replace(/\\s+/g, ' ').trim(),
+        };
+      })()`);
+      return snap.cards >= 1 && snap.selected ? snap : null;
+    }, 25_000);
+    assert.ok(liveMain.rows >= 1, `左栏没有真实会话条目：${JSON.stringify(liveMain)}`);
+    assert.equal(liveMain.selected, sid, `主区应默认打开最近的真实 session：${JSON.stringify(liveMain)}`);
+    assert.equal(liveMain.text.includes('还没有内容'), false, `有数据时主区仍出现空态文案：${liveMain.text}`);
+    assert.match(liveMain.text, /待复核|已批准|已打回/, `没有展示复核状态：${liveMain.text}`);
+    ok(`主窗主体默认打开最近会话（左栏 ${liveMain.rows} 条、产物卡片 ${liveMain.cards} 张、带复核状态、无空态文案）`);
+
+    // ---------- 3.3b 卡片数必须等于 /api/artifacts 对该 session 返回的产物条数（接口与 DOM 两个数直接比） ----------
+    const artApi = await req(backend.base, `/api/artifacts?session_id=${sid}&tenant_id=${tenant}`);
+    assert.equal(artApi.status, 200, `/api/artifacts 不是 200：${JSON.stringify(artApi.body).slice(0, 300)}`);
+    const apiFiles = (artApi.body.result && artApi.body.result.manifest && artApi.body.result.manifest.files) || [];
+    assert.ok(apiFiles.length >= 1, `种子会话的 /api/artifacts 没有产物，这条断言会变成空比较：${JSON.stringify(artApi.body).slice(0, 300)}`);
+    const domCount = await cardsOf();
+    assert.equal(domCount, apiFiles.length, `主体产物卡片 ${domCount} 张 ≠ /api/artifacts 返回 ${apiFiles.length} 条产物`);
+    const apiNames = apiFiles.map((f) => apiBase(f.path)).sort();
+    assert.deepEqual(await cardNamesOf(), apiNames, '产物卡片的具体条目与 /api/artifacts 的清单不是一一对应');
+    ok(`产物卡片数与 /api/artifacts 一致：接口 ${apiFiles.length} 条 / DOM ${domCount} 张，条目也一一对应`);
+
+    // ---------- 3.4 点开另一个会话：该 session 自己的产物；没产物才出该会话的空态 ----------
+    const blank = await req(backend.base, '/api/sessions', { method: 'POST', body: JSON.stringify({ tenant_id: tenant }) });
+    assert.equal(blank.status, 201, `建空会话失败：${JSON.stringify(blank.body)}`);
+    const blankSid = blank.body.session_id;
+    await cdp.eval(`document.querySelector('#chatHead [data-act="live-reload"]').click()`);
+    await waitFor('左栏出现两条真实会话', () => cdp.eval(`document.querySelectorAll('#rows [data-live-sid]').length === 2`), 20_000);
+    await cdp.eval(`document.querySelector('#rows [data-live-sid="${blankSid}"]').click()`);
+    const blankState = await waitFor('切到无产物会话', async () => {
+      const s = await stateOf();
+      return s && s.kind === 'empty-session' ? s : null;
+    }, 20_000);
+    assert.match(blankState.text, /这个会话还没有产物/, `无产物会话的空态不对：${blankState.text}`);
+    assert.equal(await cardsOf(), 0, '无产物会话仍渲染了上一会话的产物卡片');
+    /* 空会话也不能凑数：它的 /api/artifacts 是 404（没有产物），卡片数同样是 0 */
+    const blankArt = await req(backend.base, `/api/artifacts?session_id=${blankSid}&tenant_id=${tenant}`);
+    assert.equal(blankArt.status, 404, `空会话的 /api/artifacts 应是 404：${JSON.stringify(blankArt.body).slice(0, 200)}`);
+    assert.equal(blankArt.body.error && blankArt.body.error.code, 'E_ARTIFACT_NOT_FOUND', `空会话 404 错误码不对：${JSON.stringify(blankArt.body)}`);
+    await cdp.eval(`document.querySelector('#rows [data-live-sid="${sid}"]').click()`);
+    await waitFor('切回有产物会话', () => cardsOf().then((n) => n === apiFiles.length), 20_000);
+    assert.deepEqual(await cardNamesOf(), apiNames, '切回后有产物会话的卡片与接口清单不一致');
+    ok('点开会话切换主体：另一会话显示它自己的空态（不是加载/失败文案），切回来产物与复核状态复原且条目与接口一致');
+
+    // ---------- 3.5 三态不能是同一段文案：加载中 / 请求失败 / 后端未连 ----------
+    await proxy.setMode('slowSessions');
+    await cdp.eval(`document.querySelector('#chatHead [data-act="live-reload"]').click()`);
+    const loadingMain = await waitFor('主区 loading 占位', async () => {
+      const s = await stateOf();
+      return s && s.kind === 'loading' ? s : null;
+    }, 10_000);
+    await proxy.setMode('ok');
+    await waitFor('慢响应后主区回到有数据', () => cardsOf().then((n) => n === apiFiles.length), 25_000);
+    await proxy.setMode('sessions500');
+    await cdp.eval(`document.querySelector('#chatHead [data-act="live-reload"]').click()`);
+    const errorMain = await waitFor('主区请求失败态', async () => {
+      const s = await stateOf();
+      return s && s.kind === 'error' && s.text.includes('E_TEST_SESSIONS_DOWN') ? s : null;
+    }, 20_000);
+    await proxy.setMode('sessionsDown');
+    await cdp.eval(`document.querySelector('#chatHead [data-act="live-reload"]').click()`);
+    const offlineMain = await waitFor('主区后端未连态', async () => {
+      const s = await stateOf();
+      return s && s.kind === 'offline' ? s : null;
+    }, 20_000);
+    /* 5xx 但连接探针也不通：仍然按「后端未连接」报，不冒充接口错误 */
+    await proxy.setMode('sessions500HealthDown');
+    await cdp.eval(`document.querySelector('#chatHead [data-act="live-reload"]').click()`);
+    const offlineProbe = await waitFor('探针也不通时按未连报', async () => {
+      const s = await stateOf();
+      return s && s.kind === 'offline' && s.text.includes('无法连接后端') ? s : null;
+    }, 20_000);
+    await proxy.setMode('ok');
+    await cdp.eval(`document.querySelector('#chatHead [data-act="live-reload"]').click()`);
+    await waitFor('主区从故障恢复', () => cardsOf().then((n) => n === apiFiles.length), 25_000);
+    assert.match(loadingMain.text, /正在读取真实数据/, `加载态文案不对：${loadingMain.text}`);
+    assert.match(errorMain.text, /加载失败/, `失败态文案不对：${errorMain.text}`);
+    assert.match(offlineMain.text, /后端未连接/, `未连态文案不对：${offlineMain.text}`);
+    assert.equal(offlineProbe.kind, 'offline', `探针也不通时没有按未连报：${JSON.stringify(offlineProbe)}`);
+    assert.notEqual(loadingMain.text, errorMain.text, '加载中与请求失败用了同一段文案');
+    assert.notEqual(errorMain.text, offlineMain.text, '请求失败与后端未连用了同一段文案');
+    assert.notEqual(loadingMain.text, offlineMain.text, '加载中与后端未连用了同一段文案');
+    ok('三态各自一段文案：loading「正在读取真实数据…」/ error「真实数据加载失败」/ offline「后端未连接」，恢复后回到产物卡片');
 
     // 面板默认收起：展开后才能走 15s 定时刷新
     await cdp.eval(`(() => { const p = document.getElementById('opc-live'); if (p.classList.contains('min')) document.getElementById('opc-toggle').click(); return !p.classList.contains('min'); })()`);
