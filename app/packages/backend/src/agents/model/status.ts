@@ -49,6 +49,7 @@ export function readModelConfigStatus(env: NodeJS.ProcessEnv = process.env): Mod
     budgetUsedTokens: usage.usedTokens,
     budgetNote: BUDGET_NOTE,
     keystoreKind: keyStore.kind,
+    keystoreDegradeReason: keyStore.degradeReason,
     configFileError: stored.error,
   };
 }

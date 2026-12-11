@@ -15,7 +15,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Static } from '@sinclair/typebox';
 import { ModelConfigInput, ModelTestInput, type ModelConfigSaveOutput, type ModelKeyClearOutput } from '@opc-agent/shared';
 import { loadModelSelection } from '../agents/model/config.js';
-import { getKeyStore, writeModelConfig } from '../agents/model/config-store.js';
+import { getKeyStore, modelKeyPath, writeModelConfig } from '../agents/model/config-store.js';
 import { resetActiveModelCache } from '../agents/model/index.js';
 import { readModelConfigStatus } from '../agents/model/status.js';
 import { testModelConnection } from '../agents/model/connection-test.js';
@@ -93,12 +93,12 @@ function saveConfig(ctx: ModelRouteContext): void {
   const apiKey = typeof input.apiKey === 'string' ? input.apiKey.trim() : '';
 
   // 环境变量密钥存储只读：显式拒绝，不假装保存成功（否则界面会谎报“已配置”）。
-  if (apiKey && keyStore.kind !== 'memory') {
+  if (apiKey && keyStore.kind === 'env') {
     send(res, 400, {
       error: {
         code: 'E_MODEL_KEYSTORE_READONLY',
-        message: `当前密钥存储为 ${keyStore.kind}（只读），设置页不能保存密钥；`
-          + '设置 OPC_MODEL_KEYSTORE=memory 后重试，或直接配置环境变量 OPC_MODEL_API_KEY（DPAPI 持久化待 owner 拍板）',
+        message: '当前密钥存储为环境变量（env，只读），设置页不能保存密钥；'
+          + '默认的 dpapi（Windows DPAPI 加密持久化）或 memory 才允许写入，也可直接配置环境变量 OPC_MODEL_API_KEY',
       },
     });
     return;
@@ -141,8 +141,15 @@ function saveConfig(ctx: ModelRouteContext): void {
 
   const status = readModelConfigStatus();
   const warnings: string[] = [];
-  if (keyStore.kind === 'memory') {
+  if (keyStore.degradeReason) {
+    // 密钥存储自身降级（dpapi 不可用/写盘失败/解密失败）必须显式告知，不能只说“已保存”。
+    warnings.push(`密钥存储降级：${keyStore.degradeReason}`);
+  }
+  if (keyStore.kind === 'memory' && !keyStore.degradeReason) {
     warnings.push('当前密钥存储为进程内存（OPC_MODEL_KEYSTORE=memory）：后端重启后密钥丢失并自动回退 fake，需要重新填写');
+  }
+  if (keyStore.kind === 'dpapi') {
+    warnings.push(`密钥已用 Windows DPAPI 加密持久化（仅同一 Windows 用户在同一台机器可解密），文件：${modelKeyPath()}`);
   }
   if (keyStore.kind === 'env') {
     warnings.push('密钥来自环境变量 OPC_MODEL_API_KEY（只读）：设置页只保存了非密钥配置');
@@ -169,7 +176,9 @@ function clearKey(res: ServerResponse): void {
     keyStore.clear();
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    send(res, 400, { error: { code: /^E_[A-Z0-9_]+/.exec(message)?.[0] ?? 'E_MODEL_KEYSTORE_READONLY', message } });
+    const code = /^E_[A-Z0-9_]+/.exec(message)?.[0] ?? 'E_MODEL_KEYSTORE_READONLY';
+    // 删不掉密文是实现侧故障（500），只读存储是调用方用错（400），两者不能混。
+    send(res, code === 'E_MODEL_KEYSTORE_CLEAR_FAILED' ? 500 : 400, { error: { code, message } });
     return;
   }
   resetActiveModelCache();

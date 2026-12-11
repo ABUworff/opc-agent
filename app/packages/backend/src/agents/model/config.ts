@@ -52,7 +52,19 @@ const BLOCKED_HOSTS = new Set([
   'instance-data',
 ]);
 
+/**
+ * 对外唯一入口：解析配置后，把密钥存储自身的降级原因（如 dpapi_unavailable / 解密失败）
+ * 追加到 fake 的降级原因里，保证“为什么用不了真模型”在状态与审核结论里都看得见。
+ */
 export function loadModelSelection(env: NodeJS.ProcessEnv = process.env): ModelSelection {
+  const selection = resolveModelSelection(env);
+  if (selection.kind !== 'fake') return selection;
+  const keyStoreNote = getKeyStore(env).degradeReason;
+  if (!keyStoreNote) return selection;
+  return { ...selection, degradations: [...selection.degradations, keyStoreNote] };
+}
+
+function resolveModelSelection(env: NodeJS.ProcessEnv = process.env): ModelSelection {
   // 持久化配置是全局单例（一台机器一份模型配置）；损坏时 fail-closed，只用环境变量。
   const stored = readModelConfig();
   const persisted = stored.config;

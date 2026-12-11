@@ -37,12 +37,13 @@ const ENV_KEY = 'sk-model-config-env-only-7777777777';
 const TOKEN_HEADER = 'x-opc-local-token';
 
 // 剥离继承的 OPC_MODEL_*：否则跑测的人本机真实模型配置会串进来，断言就不成立。
+// 不设置 OPC_MODEL_KEYSTORE → 走默认 dpapi（owner 拍板后的产品默认），先验证 DPAPI 持久化。
 for (const key of Object.keys(process.env)) {
   if (key.startsWith('OPC_MODEL_')) delete process.env[key];
 }
-process.env.OPC_MODEL_KEYSTORE = 'memory';
 
 const { startStubServer } = await import('./stub-openai-server.mjs');
+const { spawnSync } = await import('node:child_process');
 const dbmod = await import(toUrl('packages/backend/src/data/db.ts'));
 const { handleRequest } = await import(toUrl('packages/backend/src/api/routes.ts'));
 const localToken = await import(toUrl('packages/backend/src/api/local-token.ts'));
@@ -117,6 +118,7 @@ const saveConfig = (overrides = {}) => request('PUT', '/api/model/config', {
 });
 
 const configFile = () => path.join(dataRoot, 'model-config.json');
+const keyFile = () => path.join(dataRoot, 'keys', 'model-key.bin');
 const readConfigFile = () => JSON.parse(fs.readFileSync(configFile(), 'utf8'));
 const traceRows = (tool) => dbmod.getDb().sqlite
   .prepare('SELECT * FROM traces WHERE tool = ? ORDER BY id ASC').all(tool);
@@ -179,7 +181,8 @@ try {
     assert.equal(status.endpointHost, null);
     assert.equal(status.model, null);
     assert.equal(status.lastCallAt, null);
-    assert.equal(status.keystoreKind, 'memory', 'OPC_MODEL_KEYSTORE=memory 应被识别');
+    assert.equal(status.keystoreKind, 'dpapi', '未显式指定时默认走 Windows DPAPI 持久化');
+    assert.equal(status.keystoreDegradeReason, null, 'DPAPI 可用时不得有降级原因');
     assert.equal(status.configFileError, null);
     assert.equal(stub.requests.length, 0, '未配置时不得有任何远程请求');
 
@@ -234,9 +237,17 @@ try {
     assert.equal(saved.body.status.budgetUsedCny, null, '没有单价就不许把 token 数当人民币');
     assert.equal(saved.body.status.budgetUsedTokens, 0);
     assert.ok(saved.body.status.budgetNote.includes('token'), '预算口径必须说明');
-    assert.ok(saved.body.warnings.some((w) => w.includes('内存')), `内存 KeyStore 必须显式警告：${saved.body.warnings}`);
+    assert.ok(saved.body.warnings.some((w) => w.includes('DPAPI')), `DPAPI 持久化必须显式告知：${saved.body.warnings}`);
     assert.equal(JSON.stringify(saved.body).includes(API_KEY), false, '响应体不得回显密钥');
     ok('保存成功：immediate 生效、真实可用、端点只给主机名、密钥不回显');
+
+    // 密钥落 DPAPI 密文：文件存在、可解出、但绝不含明文。
+    const cipherText = fs.readFileSync(keyFile(), 'utf8').trim();
+    assert.ok(cipherText.length > 0, 'DPAPI 密文文件必须非空');
+    assert.equal(cipherText.includes(API_KEY), false, 'DPAPI 文件不得含密钥明文');
+    assert.ok(/^[A-Za-z0-9+/=]+$/.test(cipherText), '密文应是 base64 文本（单行）');
+    assert.ok(Buffer.from(cipherText, 'base64').length > 0, 'base64 必须可解码');
+    assert.equal(fs.readFileSync(configFile(), 'utf8').includes(API_KEY), false, 'model-config.json 不得含密钥');
 
     // 落盘内容：非密钥配置在，密钥绝不在。
     const onDisk = readConfigFile();
@@ -383,10 +394,11 @@ try {
     const after = await getStatus();
     assert.equal(after.realModel, false);
     assert.equal(after.semanticJudgement, false);
-    // 非密钥配置保留（下次填密钥即可用），但密钥确实没了。
+    // 非密钥配置保留（下次填密钥即可用），但密钥确实没了：DPAPI 密文文件必须不存在。
     assert.equal(readConfigFile().model, 'stub-model-v1');
+    assert.equal(fs.existsSync(keyFile()), false, '清密钥必须同时删掉 DPAPI 密文文件');
     assert.equal(modelIndex.activeModel().semantic, false, '真实选择器也必须回落 fake');
-    ok('DELETE /api/model/key 回 fake，配置保留、语义判断显式关闭');
+    ok('DELETE /api/model/key 回 fake，DPAPI 文件已删除，配置保留、语义判断显式关闭');
   }
 
   /* ====================================================================== *
@@ -439,18 +451,121 @@ try {
   }
 
   /* ====================================================================== *
-   * 8. 环境变量密钥存储：只读，拒绝写入/清除
+   * 8. DPAPI 重启：非密钥配置与密钥都还在 → 仍 realModel=true
    * ====================================================================== */
-  group('8. OPC_MODEL_KEYSTORE=env：密钥存储只读，拒绝写/清');
+  group('8. DPAPI 重启（closeDb/initDb + 真新进程）：密钥从密文恢复');
   {
+    const saved = await saveConfig({ apiKey: API_KEY });
+    assert.equal(saved.body.status.realModel, true, JSON.stringify(saved.body.status));
+    assert.equal(saved.body.status.keystoreKind, 'dpapi');
+    const cipherBefore = fs.readFileSync(keyFile(), 'utf8').trim();
+    const oldToken = token;
+
+    // (a) 进程内重启语义：关库重开 + 丢掉所有密钥缓存/令牌，下一次读取必须真的从磁盘解密。
+    dbmod.closeDb();
+    dbmod.initDb(dataRoot);
+    configStore.resetKeyStoreState();
+    modelIndex.resetActiveModelCache();
+    localToken.resetLocalToken();
+    token = localToken.ensureLocalToken(dataRoot).token;
+    assert.notEqual(token, oldToken, '重启后必须换新令牌');
+
+    const afterRestart = await getStatus();
+    assert.equal(afterRestart.realModel, true, 'DPAPI 密文必须能恢复密钥，不能回退 fake');
+    assert.equal(afterRestart.semanticJudgement, true);
+    assert.equal(afterRestart.configured, true);
+    assert.equal(afterRestart.keystoreKind, 'dpapi');
+    assert.equal(afterRestart.keystoreDegradeReason, null, `解密不该有降级原因：${afterRestart.keystoreDegradeReason}`);
+    assert.equal(afterRestart.model, 'stub-model-v1');
+    assert.equal(afterRestart.endpointHost, `127.0.0.1:${stub.port}`);
+    assert.equal(fs.readFileSync(keyFile(), 'utf8').trim(), cipherBefore, '重启不应改动密文');
+    ok('closeDb/initDb + 清缓存后仍 realModel=true（密钥由 DPAPI 从磁盘解密恢复）');
+
+    // (b) 真·新进程：另一个 node 进程读同一 dataRoot、同一 DPAPI 密文 → 必须同样可用。
+    dbmod.closeDb();
+    const childCode = [
+      `const dbmod = await import(${JSON.stringify(toUrl('packages/backend/src/data/db.ts'))});`,
+      'dbmod.initDb(process.env.OPC_DATA_DIR);',
+      `const status = await import(${JSON.stringify(toUrl('packages/backend/src/agents/model/status.ts'))});`,
+      'process.stdout.write(JSON.stringify(status.readModelConfigStatus()));',
+      'dbmod.closeDb();',
+    ].join('\n');
+    const child = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', childCode], {
+      cwd: appRoot,
+      env: { ...process.env, OPC_DATA_DIR: dataRoot },
+      encoding: 'utf8',
+      timeout: 120_000,
+    });
+    assert.equal(child.status, 0, `子进程应成功：${String(child.stderr).slice(0, 800)}`);
+    const childStatus = JSON.parse(String(child.stdout));
+    assert.equal(childStatus.realModel, true, `新进程也必须能解密：${JSON.stringify(childStatus)}`);
+    assert.equal(childStatus.keystoreKind, 'dpapi');
+    assert.equal(childStatus.model, 'stub-model-v1');
+    dbmod.initDb(dataRoot);
+    ok('真·新进程（独立 node）读同一密文同样 realModel=true');
+
+    const staleToken = await request('PUT', '/api/model/config', {
+      withToken: true, tokenValue: oldToken,
+      body: { provider: 'openai-compatible', baseUrl: `${stub.base_url}/ok_probe`, model: 'stub-model-v1', egressAck: true, timeoutMs: 15000, maxOutputTokens: 1024, temperature: 0, budgetLimitCny: 10 },
+    });
+    assert.equal(staleToken.status, 403, buildDebug(staleToken));
+    assert.equal(staleToken.body.error.code, 'E_LOCAL_TOKEN_INVALID', '旧令牌必须随重启失效');
+    ok('重启后旧令牌 403（令牌随进程重启失效）');
+  }
+
+  /* ====================================================================== *
+   * 9. DPAPI 密文损坏：显式降级 fake，原因可读，不崩
+   * ====================================================================== */
+  group('9. DPAPI 密文损坏：降级 fake 且原因可读');
+  {
+    fs.writeFileSync(keyFile(), `${Buffer.from('not-a-valid-dpapi-blob').toString('base64')}\n`, 'utf8');
+    configStore.resetKeyStoreState();
+    modelIndex.resetActiveModelCache();
+
+    const status = await getStatus();
+    assert.equal(status.realModel, false, '密文损坏必须降级 fake，不能拿坏密文继续用');
+    assert.equal(status.semanticJudgement, false);
+    assert.equal(status.keystoreKind, 'dpapi');
+    assert.match(String(status.keystoreDegradeReason), /^dpapi_(decrypt_failed|corrupt)/, String(status.keystoreDegradeReason));
+    assert.match(String(status.degradeReason), /dpapi_/, `模型级降级原因也要带密钥存储原因：${status.degradeReason}`);
+    assert.equal(status.model, 'stub-model-v1', '非密钥配置仍在');
+    // 设置页保存能覆盖坏密文（重新写一份有效密文），不需要手工删文件。
+    const resaved = await saveConfig({ apiKey: API_KEY });
+    assert.equal(resaved.status, 200, buildDebug(resaved));
+    assert.equal(resaved.body.status.realModel, true, JSON.stringify(resaved.body.status));
+    assert.equal(resaved.body.status.keystoreDegradeReason, null);
+    ok(`坏密文 → fake（${String(status.keystoreDegradeReason).slice(0, 60)}…），重新保存后恢复真实模型`);
+  }
+
+  /* ====================================================================== *
+   * 10. 其它密钥存储：memory 重启丢失 / env 只读
+   * ====================================================================== */
+  group('10. memory 重启丢密钥 → fake；env 只读拒绝写入/清除');
+  {
+    process.env.OPC_MODEL_KEYSTORE = 'memory';
+    configStore.resetKeyStoreState();
+    modelIndex.resetActiveModelCache();
+    const saved = await saveConfig({ apiKey: API_KEY });
+    assert.equal(saved.body.status.realModel, true, JSON.stringify(saved.body.status));
+    assert.equal(fs.readFileSync(keyFile(), 'utf8').includes(API_KEY), false, 'memory 模式不得改动 DPAPI 文件');
+
+    dbmod.closeDb();
+    dbmod.initDb(dataRoot);
+    configStore.resetKeyStoreState();
+    modelIndex.resetActiveModelCache();
+    const afterRestart = await getStatus();
+    assert.equal(afterRestart.realModel, false, 'memory 模式的密钥必须随重启丢失');
+    assert.equal(afterRestart.semanticJudgement, false);
+    assert.equal(afterRestart.configured, false);
+    assert.equal(afterRestart.model, 'stub-model-v1', '非密钥配置必须仍在');
+    ok('memory 模式重启 → 密钥丢失、回落 fake、非密钥配置仍在');
+
     process.env.OPC_MODEL_KEYSTORE = 'env';
     process.env.OPC_MODEL_API_KEY = ENV_KEY;
     configStore.resetKeyStoreState();
-
     const envStatus = await getStatus();
     assert.equal(envStatus.keystoreKind, 'env');
     assert.equal(envStatus.realModel, true, '环境变量密钥 + 已保存的非密钥配置 → 真实可用');
-
     const put = await request('PUT', '/api/model/config', {
       withToken: true,
       body: { provider: 'openai-compatible', baseUrl: `${stub.base_url}/ok_probe`, model: 'stub-model-v1', apiKey: ENV_KEY, egressAck: true, timeoutMs: 15000, maxOutputTokens: 1024, temperature: 0, budgetLimitCny: 10 },
@@ -460,56 +575,23 @@ try {
     const del = await request('DELETE', '/api/model/key', { withToken: true });
     assert.equal(del.status, 400, buildDebug(del));
     assert.equal(del.body.error.code, 'E_MODEL_KEYSTORE_READONLY');
-    assert.equal(fs.readFileSync(configFile(), 'utf8').includes(ENV_KEY), false, '环境变量密钥不得被写进配置文件');
     assert.equal(scanDataRootFor(ENV_KEY).length, 0, '环境变量密钥不得落任何文件');
-    ok('env 存储拒绝写入/清除（400 E_MODEL_KEYSTORE_READONLY），密钥不落盘');
 
     delete process.env.OPC_MODEL_API_KEY;
-    process.env.OPC_MODEL_KEYSTORE = 'memory';
+    delete process.env.OPC_MODEL_KEYSTORE;
     configStore.resetKeyStoreState();
     modelIndex.resetActiveModelCache();
+    // 回到默认 dpapi：文件里还是上一次保存的有效密文 → 真实可用（证明三种模式互不影响）。
+    const backToDpapi = await getStatus();
+    assert.equal(backToDpapi.keystoreKind, 'dpapi');
+    assert.equal(backToDpapi.realModel, true, '切回默认 dpapi 后应恢复真实模型');
+    ok('env 只读拒绝写入/清除（400 E_MODEL_KEYSTORE_READONLY）；切回 dpapi 后恢复正常');
   }
 
   /* ====================================================================== *
-   * 9. 重启：非密钥配置仍在，内存密钥回落到 fake，旧令牌失效
+   * 11. 密钥扫描
    * ====================================================================== */
-  group('9. 重启（closeDb/initDb）：配置在、密钥丢、旧令牌失效');
-  {
-    const saved = await saveConfig({ apiKey: API_KEY });
-    assert.equal(saved.body.status.realModel, true, JSON.stringify(saved.body.status));
-    const oldToken = token;
-
-    dbmod.closeDb();
-    dbmod.initDb(dataRoot);
-    // 进程重启语义：内存密钥随进程消失，令牌与模型缓存都要重建。
-    configStore.resetKeyStoreState();
-    modelIndex.resetActiveModelCache();
-    localToken.resetLocalToken();
-    token = localToken.ensureLocalToken(dataRoot).token;
-    assert.notEqual(token, oldToken, '重启后必须换新令牌');
-
-    const afterRestart = await getStatus();
-    assert.equal(afterRestart.realModel, false, '内存密钥丢失后必须回落 fake');
-    assert.equal(afterRestart.semanticJudgement, false);
-    assert.equal(afterRestart.configured, false);
-    assert.equal(afterRestart.model, 'stub-model-v1', '非密钥配置必须仍在');
-    assert.equal(afterRestart.endpointHost, `127.0.0.1:${stub.port}`);
-    assert.equal(afterRestart.budgetLimitCny, 10);
-    assert.ok(String(afterRestart.degradeReason).length > 0);
-
-    const staleToken = await request('PUT', '/api/model/config', {
-      withToken: true, tokenValue: oldToken,
-      body: { provider: 'openai-compatible', baseUrl: `${stub.base_url}/ok_probe`, model: 'stub-model-v1', egressAck: true, timeoutMs: 15000, maxOutputTokens: 1024, temperature: 0, budgetLimitCny: 10 },
-    });
-    assert.equal(staleToken.status, 403, buildDebug(staleToken));
-    assert.equal(staleToken.body.error.code, 'E_LOCAL_TOKEN_INVALID', '旧令牌必须随重启失效');
-    ok('重启后：非密钥配置仍在、模型回落 fake、旧令牌 403');
-  }
-
-  /* ====================================================================== *
-   * 10. 密钥扫描
-   * ====================================================================== */
-  group('10. 密钥扫描：dataRoot + SQLite + model-config.json 0 命中');
+  group('11. 密钥扫描：dataRoot + DPAPI 密文 + SQLite + model-config.json 0 命中');
   {
     const fileHits = [
       ...scanDataRootFor(API_KEY),
@@ -527,12 +609,19 @@ try {
     for (const secret of [API_KEY, WRONG_KEY, ENV_KEY]) {
       assert.equal(fs.readFileSync(configFile(), 'utf8').includes(secret), false);
     }
+    // DPAPI 密文文件单独复核：存在、非空、不含明文、解密后才是密钥。
+    const cipherText = fs.readFileSync(keyFile(), 'utf8').trim();
+    assert.ok(cipherText.length > 0, 'DPAPI 密文文件必须存在');
+    for (const secret of [API_KEY, WRONG_KEY, ENV_KEY]) {
+      assert.equal(cipherText.includes(secret), false, `keys/model-key.bin 不得含明文 ${secret.slice(0, 12)}…`);
+    }
+    assert.equal(cipherText.includes('sk-'), false, '密文里不该出现任何 sk- 前缀片段');
     // 令牌不放 health、不进日志文件：health 响应里搜不到当前令牌。
     const health = await request('GET', '/api/health');
     assert.equal(health.status, 200);
     assert.equal(health.text.includes(token), false, 'health 响应不得带本机写令牌');
     assert.ok(fs.existsSync(path.join(dataRoot, 'local-token')), '令牌文件应存在（Electron 主进程从这里读）');
-    ok(`扫描 dataRoot ${countFiles(dataRoot)} 个文件、6 张表、${traceRows('model_test').length} 条 model_test trace：0 命中`);
+    ok(`扫描 dataRoot ${countFiles(dataRoot)} 个文件（含 keys/model-key.bin 密文）、6 张表、${traceRows('model_test').length} 条 model_test trace：0 命中`);
   }
 
   console.log(`\n[smoke-model-config] ${passed} 组场景全部通过；dataRoot=${dataRoot}`);

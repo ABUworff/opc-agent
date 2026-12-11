@@ -55,6 +55,11 @@ async function main(): Promise<void> {
   }
 
   // 模型选择：真实 OpenAI 兼容端点可用则启用；否则显式降级为 fake（不静默）。
+  // 顺序按 owner 要求：先把密钥读出来（DPAPI 解密一次），再用它构造模型；解密失败只降级不崩。
+  const keyStore = (await import('./agents/model/config-store.js')).getKeyStore();
+  const hasKey = keyStore.get() !== null;
+  console.log(`[backend] keystore = ${keyStore.kind}${hasKey ? '' : ' (未配置密钥)'}`
+    + `${keyStore.degradeReason ? ` (降级: ${keyStore.degradeReason})` : ''}`);
   const { activeModel } = await import('./agents/model/index.js');
   const active = activeModel();
   if (active.semantic) {

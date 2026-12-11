@@ -81,8 +81,10 @@ export const ModelConfigStatus = Type.Object(
     budgetUsedTokens: Type.Union([Type.Number(), Type.Null()]),
     /** 预算口径说明：为什么 CNY 列为空 */
     budgetNote: Type.Union([Type.String(), Type.Null()]),
-    /** 当前密钥存储种类 */
-    keystoreKind: Type.Union([Type.Literal('env'), Type.Literal('memory'), Type.Null()]),
+    /** 当前密钥存储种类（dpapi 不可用时如实回落为 memory） */
+    keystoreKind: Type.Union([Type.Literal('env'), Type.Literal('memory'), Type.Literal('dpapi'), Type.Null()]),
+    /** 密钥存储降级原因：dpapi_unavailable / dpapi_decrypt_failed / dpapi_corrupt / dpapi_persist_failed */
+    keystoreDegradeReason: Type.Union([Type.String(), Type.Null()]),
     /** model-config.json 损坏等持久化层问题；正常为 null */
     configFileError: Type.Union([Type.String(), Type.Null()]),
   },
