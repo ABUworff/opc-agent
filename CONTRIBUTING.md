@@ -53,6 +53,10 @@ npm run smoke:tool-layer     # 17 套真实后端 smoke，串行、任一失败�
 | 网络访问 | `npm run smoke:network` |
 | 全量回归 | `npm run smoke:all`（T1–T9 + 工具层 + 前端，耗时较长） |
 
+演示/截图数据不是门禁的一部分：`npm run seed:demo -- --tenant demo-co` 对**正在运行的后端**灌一套脱敏 demo 数据
+（两条业务链、任务/目标、部门群与群聊、记忆、待审批），默认幂等、`--reset` 只清该租户。见 [`app/docs/demo-seed.md`](app/docs/demo-seed.md)。
+它不进 CI，也不进 `smoke:all`——它需要独立 dataRoot 的后端，且会写真实文件。
+
 CI（`.github/workflows/ci.yml`）在 Windows 与 Ubuntu 上跑 `typecheck` + `smoke:tool-layer`，本地能过、CI 挂掉的情况请当成真 bug 处理，不要靠重跑碰运气。
 
 ## 代码风格
