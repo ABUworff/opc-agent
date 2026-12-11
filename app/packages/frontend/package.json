@@ -4,7 +4,7 @@
   "private": true,
   "license": "MIT",
   "author": "opc-agent",
-  "description": "OPC 一人公司员工工作台",
+  "description": "OWNER · 一人公司 agent",
   "main": "./.vite/build/main.cjs",
   "scripts": {
     "dev": "node ../../scripts/build-frontend.mjs --launch",

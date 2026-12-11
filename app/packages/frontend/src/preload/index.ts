@@ -1,6 +1,6 @@
 /**
  * preload 桥接：contextBridge 暴露最小 API 给 renderer
- * 后端地址由环境变量指定（默认 127.0.0.1:4317），renderer 不直接拼 URL。
+ * 后端地址由主进程下发（additionalArguments），环境变量兜底；renderer 不直接拼 URL。
  *
  * 请求约定：后端错误体是 { error: { code, message } }。
  * 失败时 Promise 以「可克隆的普通对象」reject，而不是 Error 实例：
@@ -13,8 +13,32 @@
  * 绝不作为 null 成功返回。
  */
 import { contextBridge, ipcRenderer } from 'electron';
+import type { DataRootInfo } from '../main/data-root';
 
-const BACKEND = process.env.OPC_BACKEND_URL ?? 'http://127.0.0.1:4317';
+/**
+ * 后端地址：与主进程共用同一份事实源。
+ * 优先级：
+ *   1. 主进程通过 webPreferences.additionalArguments 下发的 `--opc-backend-url=...`
+ *      （主进程用 OPC_BACKEND_URL 或 OPC_PORT 算出来的同一个地址）；
+ *   2. 兜底读环境变量 OPC_BACKEND_URL / OPC_PORT（裸跑 preload 的排障场景）；
+ *   3. 最后才退回默认 4317。
+ * 之前这里写死 4317：主进程用 OPC_PORT 拉起后端时，渲染进程会全站连不上。
+ */
+function resolveBackendBase(): string {
+  const ARG_PREFIX = '--opc-backend-url=';
+  for (const arg of process.argv ?? []) {
+    if (typeof arg === 'string' && arg.startsWith(ARG_PREFIX)) {
+      const value = arg.slice(ARG_PREFIX.length).trim();
+      if (value) return value.replace(/\/+$/, '');
+    }
+  }
+  const fromEnv = (process.env.OPC_BACKEND_URL ?? '').trim();
+  if (fromEnv) return fromEnv.replace(/\/+$/, '');
+  const port = (process.env.OPC_PORT ?? '').trim() || '4317';
+  return `http://127.0.0.1:${port}`;
+}
+
+const BACKEND = resolveBackendBase();
 /** 单次请求上限；真实演习链较慢，默认 60s，可用 OPC_REQUEST_TIMEOUT_MS 覆盖。 */
 const REQUEST_TIMEOUT_MS = Number(process.env.OPC_REQUEST_TIMEOUT_MS ?? 60000);
 
@@ -141,7 +165,36 @@ const api = {
         method: 'POST', body: JSON.stringify({ tenant_id: tenantId }),
       }
     ),
+  /** 通用平台 API：只允许 /api/platform/ 与 /api/tools/ 路径，token 不进入 renderer。 */
+  platform: (pathname: string, init?: { method?: string; body?: unknown }) => {
+    const safePath = pathname.startsWith('/api/platform/') || pathname.startsWith('/api/tools/');
+    if (!safePath || pathname.includes('..')) return Promise.reject(bridgeFailure('非法 API 路径', 'E_BRIDGE_PATH'));
+    return request<unknown>(pathname, {
+      method: init?.method ?? 'GET',
+      ...(init?.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
+    });
+  },
+  /** SSE 不能走 contextBridge 的 EventSource；由主进程代理事件并按租户订阅。 */
+  platformEvents: (tenantId: string, afterId: number, onEvent: (event: unknown) => void) => {
+    const listener = (_event: unknown, payload: unknown) => onEvent(payload);
+    ipcRenderer.on('platform:event', listener);
+    ipcRenderer.send('platform:subscribe', { tenantId, afterId });
+    return () => {
+      ipcRenderer.removeListener('platform:event', listener);
+      ipcRenderer.send('platform:unsubscribe', { tenantId });
+    };
+  },
+  /** 只读的数据根/迁移提示；不暴露完整环境变量，也不触发迁移。 */
+  dataRootInfo: () => ipcRenderer.invoke('data:root-info') as Promise<DataRootInfo>,
   openPath: (filePath: string) => ipcRenderer.invoke('shell:open-path', filePath) as Promise<{ ok: boolean; error?: string }>,
+  /** 打开设置窗口（独立 BrowserWindow） */
+  openSettings: () => ipcRenderer.invoke('settings:open') as Promise<boolean>,
+  /** 主题：写给主进程，由主进程广播到所有窗口 */
+  setTheme: (value: string) => ipcRenderer.invoke('shell:set-theme', value) as Promise<boolean>,
+  /** 订阅主题变化（设置窗口改了主题，主窗口跟着变） */
+  onTheme: (cb: (value: string) => void) => { ipcRenderer.on('shell:theme', (_e, value: string) => cb(value)); },
+  /** 订阅界面缩放变化 */
+  onZoom: (cb: (value: number) => void) => { ipcRenderer.on('shell:zoom', (_e, value: number) => cb(value)); },
   revealPath: (filePath: string) => ipcRenderer.invoke('shell:reveal-path', filePath) as Promise<{ ok: boolean; error?: string }>,
   /** 无边框窗口控制 */
   windowMinimize: () => ipcRenderer.send('window:minimize'),

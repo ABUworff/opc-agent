@@ -1,0 +1,275 @@
+/* 公司运行台（#opc-platform）—— 沿用 V4 的纸感底色、细边框与克制的状态色。
+ *
+ * 四条硬规则（与 V4 §6.9 对齐）：
+ *  1. 长串不溢出：任何可能装 URL / JSON / 无空格串的容器都写 overflow-wrap:anywhere，
+ *     网格/弹性子项一律 min-width:0，所以桌面与 420px 窄屏都不会出现横向滚动条。
+ *  2. 滚动容器唯一：桌面只有 .opcp-body（+ 会话区 .opcp-msgs 自身），
+ *     窄屏只保留 .opcp-body —— aside / msgs 不再嵌套滚动，员工列表不会被裁切。
+ *  3. 键盘可达：:focus-visible 用 V4 的 --blue，不留给浏览器默认蓝框。
+ *  4. 明暗同结构：面板自带 --opcp-* 令牌，暗色下整块覆盖，不硬编码浅色。
+ */
+
+#opc-platform{
+  position:fixed;inset:58px 12px 12px 76px;z-index:900;display:none;
+  background:var(--canvas,#f4f3ef);color:var(--ink,#202522);
+  font:12.5px/1.6 var(--font,system-ui);
+  border:1px solid var(--line,#dcded8);border-radius:var(--r-l,14px);
+  box-shadow:0 18px 60px rgba(25,32,28,.18);overflow:hidden;
+  /* 面板本地令牌（明色）：暗色同结构覆盖见 :root[data-theme="dark"] */
+  --opcp-muted:#eef0ec;--opcp-muted-ink:#697169;
+  --opcp-chip:#f0f1ee;
+  --opcp-code:#f2f4f0;
+  --opcp-track:#e6e9e3;--opcp-fill:#6f9480;
+  --opcp-av:#e3e8e1;--opcp-av-ink:#52665a;
+  --opcp-hover:#a9b1a8;
+  --opcp-ok-bg:var(--jade-soft,#e2efe7);--opcp-ok-ink:var(--jade-ink,#367257);
+  --opcp-warn-bg:#f6eeda;--opcp-warn-ink:#8a6425;
+  --opcp-bad-bg:#f7e5e0;--opcp-bad-ink:#9b4539;
+  --opcp-err-bg:#f9eae6;--opcp-err-line:#e7c4bc;--opcp-err-ink:#9d3e32;
+  --opcp-primary-bg:var(--jade-soft,#e8f0ea);--opcp-primary-line:#8aa797;--opcp-primary-ink:#2f624b;
+  --opcp-badge:#a44b3d;
+  --opcp-toast-bg:#26332c;--opcp-toast-ink:#f4f7f3;--opcp-toast-bad:#8f3f34;
+  --opcp-focus:var(--blue,#2B5BD7);
+}
+/* 暗色：底色/卡片/错误条/状态药丸/pre/toast/flag 全部换成深灰档位，不用纯黑、不用近白正文 */
+:root[data-theme="dark"] #opc-platform{
+  --opcp-muted:#212832;--opcp-muted-ink:#9AA3B0;
+  --opcp-chip:#222932;
+  --opcp-code:#1A1F27;
+  --opcp-track:#2A313B;--opcp-fill:#4BA584;
+  --opcp-av:#26313A;--opcp-av-ink:#A6BAC0;
+  --opcp-hover:#3A424F;
+  --opcp-ok-bg:var(--jade-soft,#12261F);--opcp-ok-ink:var(--jade-ink,#8ACCB3);
+  --opcp-warn-bg:var(--amber-soft,#2A2113);--opcp-warn-ink:var(--amber-ink,#DEBB84);
+  --opcp-bad-bg:var(--seal-soft,#2B1815);--opcp-bad-ink:var(--seal-ink,#E9A493);
+  --opcp-err-bg:#2A1B18;--opcp-err-line:#482B25;--opcp-err-ink:#EBA294;
+  --opcp-primary-bg:#172A23;--opcp-primary-line:#2F5A49;--opcp-primary-ink:#9ACCB9;
+  --opcp-badge:#C8563F;
+  --opcp-toast-bg:#E8ECF2;--opcp-toast-ink:#12151A;--opcp-toast-bad:#D9695A;
+  --opcp-focus:var(--blue,#6C8CE0);
+}
+#opc-platform.open{display:flex;flex-direction:column;animation:opcp-in .16s ease-out}
+#opc-live.platform-open{display:none}
+@keyframes opcp-in{from{opacity:.6;transform:translateY(4px)}to{opacity:1;transform:none}}
+
+/* ---------- 头部：标题 + 连接态 + 刷新时间 + 刷新按钮（三者语义分开，不再并置歧义） ---------- */
+.opcp-head{display:flex;align-items:center;gap:10px;padding:12px 16px;border-bottom:1px solid var(--line);background:var(--panel,#fff);flex:none;flex-wrap:wrap;min-width:0}
+.opcp-title{display:flex;align-items:baseline;gap:8px;min-width:0;overflow-wrap:anywhere}
+.opcp-title b{font-size:14px;font-weight:600;letter-spacing:.01em;white-space:nowrap}
+.opcp-tenant{color:var(--ink-3,#858b85);font:10px/1.4 var(--mono,monospace);letter-spacing:.02em;overflow-wrap:anywhere}
+.opcp-meta{display:flex;align-items:center;gap:8px;min-width:0;margin-left:2px;overflow-wrap:anywhere}
+.opcp-conn{font-size:10.5px;font-weight:600;letter-spacing:.02em;padding:2px 8px;border-radius:99px;background:var(--opcp-muted);color:var(--opcp-muted-ink);white-space:nowrap;font-style:normal}
+.opcp-conn.on{background:var(--opcp-ok-bg);color:var(--opcp-ok-ink)}
+.opcp-conn.wait{background:var(--opcp-warn-bg);color:var(--opcp-warn-ink)}
+.opcp-conn.down{background:var(--opcp-bad-bg);color:var(--opcp-bad-ink)}
+.opcp-sync{color:var(--ink-3,#858b85);opacity:.72;font:10px/1.4 var(--mono,monospace);letter-spacing:.01em;white-space:nowrap}
+.opcp-sync::before{content:'·';margin-right:6px;opacity:.7}
+.opcp .opcp-refresh{margin-left:auto;display:inline-flex;align-items:center;gap:5px;border:1px solid transparent;background:transparent;color:var(--ink-3);font:11.5px/1 var(--font,system-ui);cursor:pointer;padding:5px 9px;border-radius:8px}
+.opcp .opcp-refresh span{letter-spacing:.02em}
+.opcp .opcp-refresh:hover{background:var(--hover-bg,rgba(21,24,30,.06));border-color:var(--line);color:var(--ink)}
+
+/* ---------- 标签栏：窄屏横向滚动，不换行不压缩 ---------- */
+.opcp-tabs{display:flex;gap:2px;padding:7px 14px 0;background:var(--panel,#fff);border-bottom:1px solid var(--line);flex:none;overflow-x:auto;overflow-y:hidden;scrollbar-width:none}
+.opcp-tabs::-webkit-scrollbar{display:none}
+/* 注意：.opcp button 的通用按钮样式（描边/底色/nowrap）在下面「表单控件」里，
+ * 所以任何「不是普通按钮」的按钮（标签页、刷新、错误条动作、群组卡片）都要加一级特异性压过去。 */
+.opcp .opcp-tabs button{border:0;background:transparent;color:var(--ink-3);padding:8px 13px;border-radius:8px 8px 0 0;cursor:pointer;font:12.5px/1.4 var(--font,system-ui);position:relative;white-space:nowrap;flex:none}
+.opcp .opcp-tabs button.on{color:var(--ink);background:var(--canvas);font-weight:600}
+.opcp .opcp-tabs button.on::after{content:'';position:absolute;left:13px;right:13px;bottom:0;height:2px;border-radius:2px;background:var(--opcp-fill)}
+.opcp-tabs i{display:inline-grid;place-items:center;min-width:16px;height:16px;margin-left:5px;padding:0 4px;border-radius:8px;background:var(--opcp-badge);color:#fff;font:9.5px/1 var(--mono,monospace);font-style:normal}
+.opcp-tabs i[hidden]{display:none}
+
+/* ---------- 错误条 ---------- */
+.opcp-error{display:flex;gap:10px;align-items:flex-start;justify-content:space-between;margin:10px 14px 0;padding:9px 11px;color:var(--opcp-err-ink);background:var(--opcp-err-bg);border:1px solid var(--opcp-err-line);border-radius:8px;flex:none;min-width:0;overflow-wrap:anywhere}
+.opcp-error b{font-size:11.5px;font-weight:600}
+.opcp-error ul{margin:4px 0 0;padding-left:16px;display:grid;gap:2px;min-width:0}
+.opcp-error li{font-size:11.5px;overflow-wrap:anywhere}
+.opcp-error-acts{display:flex;gap:6px;flex:none}
+.opcp .opcp-error-acts button{padding:3px 8px;font-size:11px}
+
+/* ---------- 正文：桌面唯一（页面级）滚动容器 ---------- */
+.opcp-body{flex:1 1 auto;min-height:0;min-width:0;overflow:auto;overflow-x:hidden;padding:16px;overscroll-behavior:contain;scrollbar-width:thin}
+.opcp-toolbar{margin-bottom:14px;min-width:0}
+.opcp-toolbar form,.opcp-approval form{display:flex;gap:8px;flex-wrap:wrap;min-width:0}
+
+/* ---------- 表单控件 ---------- */
+.opcp input,.opcp select,.opcp textarea{min-width:0;max-width:100%;border:1px solid var(--line);background:var(--panel);color:var(--ink);border-radius:7px;padding:7px 10px;font:12.5px/1.5 var(--font,system-ui);overflow-wrap:anywhere}
+.opcp input::placeholder,.opcp textarea::placeholder{color:var(--ink-4,#B4BAC3)}
+.opcp textarea{width:100%;box-sizing:border-box;min-height:62px;resize:vertical;line-height:1.55}
+.opcp select{max-width:100%}
+.opcp-toolbar input{flex:1;min-width:180px}
+.opcp button{border:1px solid var(--line);background:var(--panel);color:var(--ink-2);border-radius:7px;padding:6px 11px;font:12px/1.4 var(--font,system-ui);cursor:pointer;white-space:nowrap}
+.opcp button:hover{border-color:var(--opcp-hover);color:var(--ink)}
+.opcp button.primary{background:var(--opcp-primary-bg);border-color:var(--opcp-primary-line);color:var(--opcp-primary-ink);font-weight:600}
+.opcp button.danger{color:var(--opcp-bad-ink);border-color:var(--opcp-err-line)}
+.opcp button:disabled{opacity:.45;cursor:not-allowed}
+.opcp-form{display:flex;gap:8px;flex-wrap:wrap;align-items:center;min-width:0}
+.opcp-form--stack{display:grid;gap:8px;align-items:stretch;min-width:0}
+.opcp-form--stack textarea{min-height:70px}
+.opcp-row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;min-width:0}
+.opcp-row>*{min-width:0}
+.opcp-field{display:inline-flex;align-items:center;gap:6px;color:var(--ink-3);font-size:10.5px;font-weight:500;letter-spacing:.01em;min-width:0}
+.opcp-field>span{white-space:nowrap}
+.opcp-field input,.opcp-field select{padding:5px 8px;font-size:12px}
+.opcp-field input[type=number]{width:96px}
+.opcp-inline{display:grid;gap:7px;padding-top:8px;border-top:1px dashed var(--line);min-width:0}
+
+/* ---------- 文字层级 ---------- */
+.opcp-hint{color:var(--ink-3);font-size:11px;line-height:1.55;margin:0;overflow-wrap:anywhere}
+.opcp-note{margin:0;padding:7px 9px;border-radius:7px;background:var(--opcp-warn-bg);color:var(--opcp-warn-ink);font-size:11px;line-height:1.55;overflow-wrap:anywhere}
+.opcp-note.bad{background:var(--opcp-bad-bg);color:var(--opcp-bad-ink)}
+.opcp-flags{display:flex;gap:6px;flex-wrap:wrap;min-width:0}
+.opcp-flag{padding:1px 7px;border-radius:99px;background:var(--opcp-chip);color:var(--opcp-muted-ink);font-size:10px;font-weight:500;letter-spacing:.01em;white-space:nowrap;max-width:100%;overflow:hidden;text-overflow:ellipsis}
+.opcp-flag.on{background:var(--opcp-ok-bg);color:var(--opcp-ok-ink)}
+.opcp-flag.warn{background:var(--opcp-warn-bg);color:var(--opcp-warn-ink)}
+
+/* ---------- 卡片 ---------- */
+.opcp-card{border:1px solid var(--line);background:var(--panel);border-radius:9px;padding:11px;margin-bottom:9px;display:grid;gap:8px;min-width:0;overflow-wrap:anywhere}
+.opcp-card>div,.opcp-approval header>div{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;min-width:0}
+.opcp-card b{font-size:12.5px;font-weight:600;line-height:1.45;overflow-wrap:anywhere;min-width:0}
+.opcp-card p{margin:0;color:var(--ink-2);font-size:12px;line-height:1.6;white-space:pre-wrap;overflow-wrap:anywhere}
+.opcp-card footer{display:flex;align-items:center;justify-content:space-between;gap:8px;color:var(--ink-3);font-size:11px;flex-wrap:wrap;min-width:0}
+.opcp-card small{color:var(--ink-3);font-size:11px;overflow-wrap:anywhere}
+.opcp-result{margin:0;padding:9px;max-height:200px;overflow:auto;background:var(--opcp-code);border-radius:7px;font:10.5px/1.5 var(--mono,monospace);white-space:pre-wrap;overflow-wrap:anywhere}
+
+/* ---------- 状态药丸 ---------- */
+.opcp-status{display:inline-flex;align-items:center;border-radius:99px;padding:2px 8px;background:var(--opcp-muted);color:var(--opcp-muted-ink);font-size:10px;font-weight:600;letter-spacing:.02em;white-space:nowrap;flex:none}
+.opcp-status.pending,.opcp-status.doing,.opcp-status.waiting,.opcp-status.waiting_approval,.opcp-status.running,.opcp-status.creating,.opcp-status.pending_approval,.opcp-status.manual{background:var(--opcp-warn-bg);color:var(--opcp-warn-ink)}
+.opcp-status.done,.opcp-status.approved,.opcp-status.completed,.opcp-status.installed,.opcp-status.active,.opcp-status.auto{background:var(--opcp-ok-bg);color:var(--opcp-ok-ink)}
+.opcp-status.failed,.opcp-status.rejected,.opcp-status.blocked,.opcp-status.canceled,.opcp-status.error,.opcp-status.stopped{background:var(--opcp-bad-bg);color:var(--opcp-bad-ink)}
+.opcp-status.high,.opcp-status.urgent{background:var(--opcp-bad-bg);color:var(--opcp-bad-ink)}
+.opcp-status.disabled,.opcp-status.readonly{background:var(--opcp-chip);color:var(--opcp-muted-ink)}
+
+/* ---------- 沟通 ---------- */
+.opcp-chat{display:grid;grid-template-columns:240px minmax(0,1fr);gap:14px;height:100%;min-height:420px;min-width:0}
+.opcp-chat>aside{border-right:1px solid var(--line);padding-right:12px;overflow:auto;min-width:0}
+.opcp-chat h3{letter-spacing:.02em}
+/* 群组按钮里是「名称 + 系统注入的长串」，必须能换行：.opcp button 的 nowrap 要在这里推翻 */
+.opcp .opcp-conv{display:flex;width:100%;max-width:100%;flex-direction:column;align-items:stretch;gap:2px;border:0;background:transparent;text-align:left;padding:8px;border-radius:8px;white-space:normal;min-width:0;overflow-wrap:anywhere;word-break:break-word}
+.opcp-conv b{display:block;max-width:100%;min-width:0;font-size:12px;font-weight:600;line-height:1.45;overflow-wrap:anywhere;word-break:break-word}
+.opcp-conv.on{background:var(--panel);box-shadow:0 0 0 1px var(--line)}
+.opcp-conv span{color:var(--ink-3);font-size:10px;letter-spacing:.01em}
+.opcp-person{display:flex;align-items:center;gap:9px;padding:8px 4px;min-width:0}
+.opcp-person>div{display:grid;min-width:0;overflow-wrap:anywhere}
+.opcp-person b{font-size:12px;font-weight:600;line-height:1.45;overflow-wrap:anywhere}
+.opcp-person span{color:var(--ink-3);font-size:10.5px;line-height:1.5;overflow-wrap:anywhere}
+.opcp-person button{margin-left:auto;flex:none}
+.opcp-avatar{display:grid;place-items:center;width:28px;height:28px;flex:none;border-radius:9px;background:var(--opcp-av);color:var(--opcp-av-ink);font-weight:600;font-size:12px}
+.opcp-thread{display:grid;grid-template-rows:minmax(0,1fr) auto;min-width:0}
+.opcp-msgs{overflow:auto;overflow-x:hidden;padding:4px 8px 12px;min-width:0}
+.opcp-msg{max-width:78%;padding:9px 12px;margin-bottom:10px;background:var(--panel);border:1px solid var(--line);border-radius:10px;min-width:0;overflow-wrap:anywhere}
+.opcp-msg header{display:flex;gap:12px;justify-content:space-between;color:var(--ink-3);font:10.5px/1.5 var(--font,system-ui);letter-spacing:.01em;flex-wrap:wrap;min-width:0}
+.opcp-msg header b{font-weight:600;color:var(--ink-2)}
+.opcp-msg p{margin:5px 0 0;font-size:13px;line-height:1.6;white-space:pre-wrap;overflow-wrap:anywhere}
+.opcp-thread form{display:flex;gap:8px;border-top:1px solid var(--line);padding-top:10px;min-width:0}
+.opcp-thread input{flex:1;min-width:0}
+
+/* ---------- 空态：居中、可读、带下一步 ---------- */
+.opcp-empty{display:grid;gap:8px;place-items:center;justify-items:center;text-align:center;padding:44px 20px;color:var(--ink-3);border:1px dashed var(--line);border-radius:10px;background:color-mix(in srgb,var(--panel) 45%,transparent)}
+.opcp-empty b{color:var(--ink-2);font-size:13px;font-weight:600;letter-spacing:.01em}
+.opcp-empty span{max-width:420px;font-size:12px;line-height:1.65;overflow-wrap:anywhere}
+.opcp-mini-empty{color:var(--ink-3);text-align:center;font-size:11px;line-height:1.6;margin:10px 0;overflow-wrap:anywhere}
+
+/* ---------- 看板 / 分栏 ---------- */
+.opcp-board{display:grid;grid-template-columns:repeat(4,minmax(180px,1fr));gap:12px;align-items:start;min-width:0}
+.opcp-board>section{background:color-mix(in srgb,var(--panel) 65%,transparent);border:1px solid var(--line);border-radius:10px;padding:10px;min-height:180px;min-width:0}
+.opcp-board h3,.opcp-split h3,.opcp-chat h3,.opcp-cu h3{display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin:0 0 9px;font-size:11px;font-weight:600;letter-spacing:.04em;color:var(--ink-3);text-transform:uppercase}
+.opcp-board h3 i,.opcp-split h3 i,.opcp-cu h3 i{font-style:normal;font:10.5px/1.4 var(--mono,monospace);letter-spacing:.01em;color:var(--ink-3)}
+.opcp-split{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px;min-width:0}
+.opcp-split--wide{grid-template-columns:repeat(2,minmax(0,1fr))}
+.opcp-split>section{min-width:0}
+.opcp-progress{height:4px;border-radius:4px;background:var(--opcp-track);overflow:hidden}
+.opcp-progress i{display:block;height:100%;background:var(--opcp-fill)}
+
+/* ---------- 计划 ---------- */
+.opcp-plan{border:1px solid var(--line);background:var(--panel);border-radius:9px;padding:10px;margin-bottom:8px;min-width:0}
+.opcp-plan>summary{display:flex;justify-content:space-between;gap:8px;cursor:pointer;align-items:center;min-width:0;list-style:none}
+.opcp-plan>summary::-webkit-details-marker{display:none}
+.opcp-plan>summary b{font-size:12px;font-weight:600;overflow-wrap:anywhere;min-width:0}
+.opcp-plan p{margin:6px 0 0}
+.opcp-steps{list-style:none;margin:8px 0 0;padding:0;display:grid;gap:6px;min-width:0}
+.opcp-step{border-top:1px dashed var(--line);padding-top:6px;min-width:0}
+.opcp-step:first-child{border-top:0;padding-top:0}
+.opcp-step>div{display:flex;justify-content:space-between;gap:8px;align-items:baseline;min-width:0}
+.opcp-step b{font-size:12px;font-weight:600;overflow-wrap:anywhere;min-width:0}
+
+/* ---------- 审批 ---------- */
+.opcp-approval{max-width:760px;border:1px solid var(--line);background:var(--panel);border-radius:11px;padding:14px;margin-bottom:12px;min-width:0;overflow-wrap:anywhere}
+.opcp-approval header{display:flex;gap:10px;align-items:flex-start;justify-content:space-between;min-width:0}
+.opcp-approval b{font-size:13px;font-weight:600;overflow-wrap:anywhere}
+.opcp-approval p{margin:4px 0;color:var(--ink-2);font-size:12px;line-height:1.6;overflow-wrap:anywhere}
+.opcp-approval dl{display:grid;grid-template-columns:80px minmax(0,1fr);gap:4px 10px;color:var(--ink-3);font-size:11px;min-width:0}
+.opcp-approval dt{font-weight:500;letter-spacing:.01em}
+.opcp-approval dd{margin:0;color:var(--ink-2);overflow-wrap:anywhere}
+.opcp-approval form{margin-top:12px}
+.opcp-approval input{flex:1;min-width:180px}
+
+/* ---------- Swarm / 扩展 ---------- */
+.opcp-swarm footer .opcp-row,.opcp-ext footer .opcp-row{justify-content:flex-end}
+.opcp-members{list-style:none;margin:0;padding:8px 0 0;border-top:1px dashed var(--line);display:grid;gap:7px;min-width:0}
+.opcp-member{display:grid;gap:3px;min-width:0}
+.opcp-member>div{display:flex;justify-content:space-between;gap:8px;align-items:baseline;min-width:0}
+.opcp-member b{font-size:12px;font-weight:600;overflow-wrap:anywhere}
+.opcp-member p{margin:0;color:var(--ink-2);font-size:11.5px;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere}
+.opcp-ext footer,.opcp-agent footer{gap:6px}
+
+/* ---------- 工具目录 + CU ---------- */
+.opcp-tools{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:10px;min-width:0}
+.opcp-tools pre{max-height:320px;overflow:auto;margin:0;padding:9px;background:var(--opcp-code);border-radius:7px;font:10.5px/1.5 var(--mono,monospace);white-space:pre-wrap;overflow-wrap:anywhere}
+.opcp-cu{margin-top:18px;border:1px solid var(--line);border-radius:11px;padding:14px;background:color-mix(in srgb,var(--panel) 70%,transparent);display:grid;gap:10px;min-width:0;overflow-wrap:anywhere}
+.opcp-cu code{font:10.5px/1.5 var(--mono,monospace);padding:1px 5px;border-radius:4px;background:var(--opcp-code);color:var(--ink-2)}
+.opcp-cu .opcp-form{align-items:flex-end}
+.opcp-cu-state{justify-content:flex-start;gap:8px}
+
+/* ---------- toast ---------- */
+.opcp-toast{position:fixed;right:28px;bottom:26px;max-width:440px;padding:10px 14px;border-radius:9px;background:var(--opcp-toast-bg);color:var(--opcp-toast-ink);font-size:12px;font-weight:500;line-height:1.5;box-shadow:0 8px 28px rgba(0,0,0,.22);opacity:0;transform:translateY(6px);pointer-events:none;transition:opacity .16s ease,transform .16s ease;z-index:1000;overflow-wrap:anywhere}
+.opcp-toast.on{opacity:1;transform:none}
+.opcp-toast.bad{background:var(--opcp-toast-bad)}
+
+/* ---------- 键盘可达：V4 的 --blue，不用浏览器默认蓝框 ---------- */
+.opcp button:focus-visible,.opcp input:focus-visible,.opcp select:focus-visible,.opcp textarea:focus-visible,
+.opcp summary:focus-visible,.opcp [tabindex]:focus-visible{outline:2px solid var(--opcp-focus);outline-offset:2px}
+.opcp button:focus:not(:focus-visible),.opcp input:focus:not(:focus-visible),.opcp select:focus:not(:focus-visible),
+.opcp textarea:focus:not(:focus-visible),.opcp summary:focus:not(:focus-visible){outline:none}
+
+/* ---------- 减少动效 ---------- */
+@media (prefers-reduced-motion:reduce){
+  #opc-platform.open{animation:none}
+  .opcp *{transition:none!important;animation:none!important}
+  .opcp-toast{transform:none}
+}
+
+/* ---------- 中屏 ---------- */
+@media(max-width:1100px){
+  #opc-platform{inset:56px 8px 8px 64px}
+  .opcp-board{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .opcp-chat{grid-template-columns:190px minmax(0,1fr)}
+}
+@media(max-width:860px){
+  .opcp-split,.opcp-split--wide{grid-template-columns:minmax(0,1fr)}
+  .opcp-board{grid-template-columns:minmax(0,1fr)}
+  .opcp-tools{grid-template-columns:minmax(0,1fr)}
+  .opcp-approval dl{grid-template-columns:minmax(0,1fr)}
+}
+
+/* ---------- 窄屏（420px 真实可用）：只留 .opcp-body 一个滚动容器 ---------- */
+@media(max-width:760px){
+  #opc-platform{inset:52px 0 0 0;border-radius:0}
+  .opcp-head{padding:10px 12px;gap:8px}
+  .opcp-refresh span{display:none}
+  .opcp-sync{display:none}
+  .opcp-body{padding:12px;overflow-y:auto;overflow-x:hidden}
+  .opcp-chat{grid-template-columns:minmax(0,1fr);height:auto;min-height:0;gap:10px}
+  .opcp-chat>aside{border-right:0;border-bottom:1px solid var(--line);padding:0 0 10px;overflow:visible;max-height:none}
+  .opcp-thread{grid-template-rows:auto auto}
+  /* 窄屏单滚动容器下让输入框贴住可视底部，长历史时不用先滚过整段内容才能发送。 */
+  .opcp-thread form{position:sticky;bottom:0;z-index:2;background:var(--panel);padding:10px 0 4px}
+  .opcp-msgs{overflow:visible;padding:0}
+  .opcp-msg{max-width:100%}
+  .opcp-toolbar input{min-width:0}
+  .opcp-field{flex:1 1 100%;min-width:0}
+  .opcp-field input,.opcp-field select{width:100%}
+  .opcp-approval{padding:12px}
+  .opcp-cu{padding:12px}
+  .opcp-toast{left:12px;right:12px;max-width:none;bottom:14px}
+}
