@@ -123,6 +123,8 @@ function saveConfig(ctx: ModelRouteContext): void {
     temperature: input.temperature,
     egressAck: input.egressAck,
     budgetLimitCny: input.budgetLimitCny,
+    // 单价是可选配置：不传（或传 null）= 不折算人民币，不是 0 元。
+    pricePer1kTokensCny: input.pricePer1kTokensCny ?? null,
   });
   let keyStored = false;
   if (apiKey) {
@@ -159,6 +161,9 @@ function saveConfig(ctx: ModelRouteContext): void {
   }
   if (!status.realModel && !warnings.length) {
     warnings.push(`当前仍未启用真实模型：${status.degradeReason ?? '原因见状态'}`);
+  }
+  if (input.pricePer1kTokensCny === null || input.pricePer1kTokensCny === undefined) {
+    warnings.push('未设置单价（pricePer1kTokensCny）：预算只显示 token 用量，不折算人民币');
   }
   const output: ModelConfigSaveOutput = {
     status,

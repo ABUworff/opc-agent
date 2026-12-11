@@ -97,7 +97,7 @@
 ### 4.2 非密钥配置（`<dataRoot>/model-config.json`）
 
 白名单字段：`provider / baseUrl / model / timeoutMs / maxOutputTokens / temperature / egressAck /
-budgetLimitCny / updatedAt`。**不含 apiKey**；文件里若出现 `apiKey` 字段按损坏处理并拒读。
+budgetLimitCny / pricePer1kTokensCny / updatedAt`。**不含 apiKey**；文件里若出现 `apiKey` 字段按损坏处理并拒读。
 原子写（临时文件 → rename），权限尽力收到 0600。文件损坏时 fail-closed：忽略持久化配置、只用环境变量，
 并在状态里通过 `configFileError` 说明原因。
 
@@ -111,12 +111,14 @@ preload 交给 renderer，写请求放在 `x-opc-local-token` 头。进程重启
 - 威胁模型：挡“本机任意网页通过 127.0.0.1 匿名驱动设置接口”（网页读不到本地文件）；挡不住已在同一
   Windows 用户下运行的本地进程——那类进程本来就能读环境变量与后端内存。
 
-### 4.4 已知口径与边界（待 owner 拍板）
+### 4.4 预算口径（已定）与边界
 
-- **预算币种**：现有 `budget_usage.cost` 记录的是 token 数（一期以 token 作 credit），没有单价/汇率，
-  因此 `ModelConfigStatus.budgetUsedCny` 恒为 `null`，实际用量放在 `budgetUsedTokens`（当日 token），
-  并在 `budgetNote` 里说明口径。设置页保存的 `budgetLimitCny` 只是“用户声明的上限”，当前没有任何执行点
-  会用人民币口径阻断调用。
+- 账本（`budget_usage.cost`）记的是 **token 数**，不是金额；金额只在设置了单价时折算。
+- `ModelConfigInput.pricePer1kTokensCny`（可选，0–1000 元 / 1k tokens，null=不折算）：
+  - 设置后 `budgetUsedCny = 当日 tokens ÷ 1000 × 单价`，**四舍五入到分**（如 200 tokens × 12.5 元/1k = 2.5 元；
+    200 tokens × 0.03 元/1k = 0.006 → 0.01 元）；
+  - 未设置时 `budgetUsedCny = null`，`budgetUsedTokens` 照常返回，`budgetNote` 写“未设置单价，仅显示 token 用量”。
+- `budgetLimitCny` 是“用户声明的上限”，当前没有任何执行点按人民币口径阻断调用（账本记 token，见上）。
 - 最近调用时间取自现有 `traces(tool='model_call')` 与 `budget_usage`，未新建表。
 - **DPAPI 的可迁移性**：密文绑定 Windows 用户 + 机器。换用户、换机器、重置系统凭据，密文都解不开，
   只能重新填一次密钥（会显式降级 fake 并给出 `dpapi_decrypt_failed` 原因，不会崩、不会静默）。

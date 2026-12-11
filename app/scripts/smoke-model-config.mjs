@@ -257,8 +257,9 @@ try {
     assert.equal(Object.hasOwn(onDisk, 'apiKey'), false, 'model-config.json 不得含 apiKey 字段');
     assert.deepEqual(Object.keys(onDisk).sort(), [
       'baseUrl', 'budgetLimitCny', 'egressAck', 'maxOutputTokens', 'model',
-      'provider', 'temperature', 'timeoutMs', 'updatedAt',
+      'pricePer1kTokensCny', 'provider', 'temperature', 'timeoutMs', 'updatedAt',
     ]);
+    assert.equal(onDisk.pricePer1kTokensCny, null, '未提交单价时落盘应为 null（不是 0 元）');
     const rawConfig = fs.readFileSync(configFile(), 'utf8');
     assert.equal(rawConfig.includes(API_KEY), false, '配置文件不得含密钥明文');
 
@@ -446,8 +447,36 @@ try {
     const usageStatus = await getStatus();
     assert.equal(usageStatus.budgetUsedTokens, 200, `当日 token 用量应为 200：${usageStatus.budgetUsedTokens}`);
     assert.equal(usageStatus.lastCallAt, now, '最近调用时间取自现有 budget_usage');
-    assert.equal(usageStatus.budgetUsedCny, null, '没有单价就不编造人民币金额');
+    assert.equal(usageStatus.budgetUsedCny, null, '没有单价时金额必须为 null，不能把 token 当钱');
+    assert.equal(usageStatus.pricePer1kTokensCny, null);
+    assert.match(String(usageStatus.budgetNote), /未设置单价/, '没单价时要说明“只显示 token 用量”');
     ok('预算/最近调用聚合自现有 budget_usage（跨租户计入，无新表）');
+
+    // 填单价 → 人民币金额按 当日 tokens ÷ 1000 × 单价 折算，四舍五入到分。
+    const priced = await saveConfig({ pricePer1kTokensCny: 12.5 });
+    assert.equal(priced.status, 200, buildDebug(priced));
+    assert.equal(priced.body.status.pricePer1kTokensCny, 12.5);
+    assert.equal(priced.body.status.budgetUsedCny, 2.5, `200 tokens × 12.5 元/1k = 2.5 元：${priced.body.status.budgetUsedCny}`);
+    assert.equal(priced.body.status.budgetUsedTokens, 200, '金额与 token 用量并存');
+    assert.match(String(priced.body.status.budgetNote), /单价/, '有单价时说明折算口径');
+    assert.equal(readConfigFile().pricePer1kTokensCny, 12.5, '单价要落盘（非密钥配置）');
+
+    // 分位四舍五入：200 tokens × 0.03 元/1k = 0.006 → 0.01 元。
+    const rounded = await saveConfig({ pricePer1kTokensCny: 0.03 });
+    assert.equal(rounded.body.status.budgetUsedCny, 0.01, `0.006 应四舍五入到 0.01：${rounded.body.status.budgetUsedCny}`);
+
+    // 单价校验：非负、上限 1000 元 / 1k tokens。
+    for (const badPrice of [-1, 1001]) {
+      const bad = await saveConfig({ pricePer1kTokensCny: badPrice });
+      assert.equal(bad.status, 400, `单价 ${badPrice} 必须被拒绝：${buildDebug(bad)}`);
+      assert.equal(bad.body.error.code, 'E_MODEL_CONFIG_INVALID');
+    }
+    assert.equal(readConfigFile().pricePer1kTokensCny, 0.03, '被拒绝的单价不得覆盖已存值');
+    ok('单价：12.5 元/1k → 2.5 元；0.03 → 四舍五入 0.01；-1/1001 被 400 拒绝');
+    // 回到“不折算”，后续分组与最初口径一致。
+    const clearedPrice = await saveConfig({ pricePer1kTokensCny: null });
+    assert.equal(clearedPrice.body.status.budgetUsedCny, null);
+    assert.equal(clearedPrice.body.status.budgetUsedTokens, 200);
   }
 
   /* ====================================================================== *
@@ -455,9 +484,11 @@ try {
    * ====================================================================== */
   group('8. DPAPI 重启（closeDb/initDb + 真新进程）：密钥从密文恢复');
   {
-    const saved = await saveConfig({ apiKey: API_KEY });
+    const saved = await saveConfig({ apiKey: API_KEY, pricePer1kTokensCny: 12.5 });
     assert.equal(saved.body.status.realModel, true, JSON.stringify(saved.body.status));
     assert.equal(saved.body.status.keystoreKind, 'dpapi');
+    assert.equal(saved.body.status.pricePer1kTokensCny, 12.5);
+    assert.equal(saved.body.status.budgetUsedCny, 2.5, '重启前金额按单价折算');
     const cipherBefore = fs.readFileSync(keyFile(), 'utf8').trim();
     const oldToken = token;
 
@@ -478,6 +509,8 @@ try {
     assert.equal(afterRestart.keystoreDegradeReason, null, `解密不该有降级原因：${afterRestart.keystoreDegradeReason}`);
     assert.equal(afterRestart.model, 'stub-model-v1');
     assert.equal(afterRestart.endpointHost, `127.0.0.1:${stub.port}`);
+    assert.equal(afterRestart.pricePer1kTokensCny, 12.5, '单价属非密钥配置，重启必须仍在');
+    assert.equal(afterRestart.budgetUsedCny, 2.5, '重启后金额口径不变');
     assert.equal(fs.readFileSync(keyFile(), 'utf8').trim(), cipherBefore, '重启不应改动密文');
     ok('closeDb/initDb + 清缓存后仍 realModel=true（密钥由 DPAPI 从磁盘解密恢复）');
 

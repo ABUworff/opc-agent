@@ -11,9 +11,15 @@ import { getDb } from '../../data/db.js';
 import { loadModelSelection } from './config.js';
 import { getKeyStore, readModelConfig } from './config-store.js';
 
-/** 预算口径说明：现有账本记的是 token，不是人民币，不能凭它编造金额。 */
-const BUDGET_NOTE = '现有 budget_usage.cost 记录的是 token 数（一期以 token 作 credit），没有单价/汇率，'
-  + '无法折算人民币；budgetUsedTokens 为当日 token 用量，预算币种待 owner 拍板';
+/**
+ * 预算口径说明：
+ * - 账本（budget_usage.cost）记的是 token 数，不是金额；
+ * - 只有设置了单价 `pricePer1kTokensCny` 才会折算人民币，否则金额留空（绝不把 token 当钱展示）。
+ */
+const BUDGET_NOTE_NO_PRICE = '未设置单价（pricePer1kTokensCny），仅显示 token 用量；在模型配置里填单价即可折算人民币';
+function budgetNoteWithPrice(price: number): string {
+  return `已按单价 ${price} 元 / 1k tokens 折算：当日 tokens ÷ 1000 × 单价，四舍五入到分`;
+}
 
 export function readModelConfigStatus(env: NodeJS.ProcessEnv = process.env): ModelConfigStatus {
   const stored = readModelConfig();
@@ -31,6 +37,7 @@ export function readModelConfigStatus(env: NodeJS.ProcessEnv = process.env): Mod
     : realModel ? [] : ['fake-model：未启用真实模型，语义与风格判断未执行'];
 
   const usage = readUsageSummary();
+  const price = persisted?.pricePer1kTokensCny ?? null;
 
   return {
     // 已配置 = 端点 + 模型名 + 密钥三者齐备；只有部分信息时由 degradeReason 说明缺什么。
@@ -44,14 +51,22 @@ export function readModelConfigStatus(env: NodeJS.ProcessEnv = process.env): Mod
     degradeReason: realModel ? null : degradations.join(' | '),
     lastCallAt: usage.lastCallAt,
     budgetLimitCny: persisted?.budgetLimitCny ?? null,
-    // 没有单价就不写金额：宁可留空，也不把 token 数当成人民币展示。
-    budgetUsedCny: null,
+    pricePer1kTokensCny: price,
+    // 有单价才算钱（四舍五入到分）；没有单价就留空，不猜、不编。
+    budgetUsedCny: price === null ? null : tokensToCny(usage.usedTokens, price),
     budgetUsedTokens: usage.usedTokens,
-    budgetNote: BUDGET_NOTE,
+    budgetNote: price === null ? BUDGET_NOTE_NO_PRICE : budgetNoteWithPrice(price),
     keystoreKind: keyStore.kind,
     keystoreDegradeReason: keyStore.degradeReason,
     configFileError: stored.error,
   };
+}
+
+/** tokens × 单价 / 1000，四舍五入到分；负值/异常输入一律按 0 处理。 */
+export function tokensToCny(tokens: number | null, pricePer1kTokensCny: number): number {
+  const t = Number.isFinite(tokens ?? NaN) ? Math.max(0, Number(tokens)) : 0;
+  const p = Number.isFinite(pricePer1kTokensCny) ? Math.max(0, pricePer1kTokensCny) : 0;
+  return Math.round((t / 1000) * p * 100) / 100;
 }
 
 interface UsageSummary {

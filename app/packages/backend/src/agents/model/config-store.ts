@@ -397,6 +397,8 @@ export interface StoredModelConfig {
   temperature: number;
   egressAck: boolean;
   budgetLimitCny: number | null;
+  /** 单价（人民币元 / 1k tokens）；null = 不折算金额（不是 0 元） */
+  pricePer1kTokensCny: number | null;
   updatedAt: string;
 }
 
@@ -412,8 +414,10 @@ export interface ModelConfigSnapshot {
 /** 白名单：只有这些字段会落盘，apiKey 永远不在此列。 */
 const CONFIG_FIELDS = [
   'provider', 'baseUrl', 'model', 'timeoutMs', 'maxOutputTokens',
-  'temperature', 'egressAck', 'budgetLimitCny', 'updatedAt',
+  'temperature', 'egressAck', 'budgetLimitCny', 'pricePer1kTokensCny', 'updatedAt',
 ] as const;
+/** 单价上限（元 / 1k tokens）：挡住“填了个 1e9 结果界面炸掉”的误输入。 */
+export const PRICE_PER_1K_TOKENS_MAX_CNY = 1000;
 const MAX_FILE_BYTES = 64 * 1024;
 
 export function modelConfigPath(dataRoot?: string): string {
@@ -478,11 +482,18 @@ function normalizeStoredConfig(raw: unknown): { config: StoredModelConfig } | { 
   if (obj.budgetLimitCny !== null && obj.budgetLimitCny !== undefined && budgetLimitCny === null) {
     return { error: 'budgetLimitCny 取值非法' };
   }
+  const pricePer1kTokensCny = obj.pricePer1kTokensCny === null || obj.pricePer1kTokensCny === undefined
+    ? null
+    : asNum(obj.pricePer1kTokensCny, 0, PRICE_PER_1K_TOKENS_MAX_CNY);
+  if (obj.pricePer1kTokensCny !== null && obj.pricePer1kTokensCny !== undefined && pricePer1kTokensCny === null) {
+    return { error: `pricePer1kTokensCny 取值非法（应是 0 - ${PRICE_PER_1K_TOKENS_MAX_CNY} 之间的数字）` };
+  }
   return {
     config: {
       provider, baseUrl, model, timeoutMs, maxOutputTokens, temperature,
       egressAck: obj.egressAck,
       budgetLimitCny,
+      pricePer1kTokensCny,
       updatedAt: typeof obj.updatedAt === 'string' && obj.updatedAt ? obj.updatedAt : new Date(0).toISOString(),
     },
   };
@@ -497,6 +508,7 @@ export interface ModelConfigWrite {
   temperature: number;
   egressAck: boolean;
   budgetLimitCny: number | null;
+  pricePer1kTokensCny: number | null;
 }
 
 /** 写非密钥配置：原子替换（先写临时文件再 rename），文件权限收到当前用户。 */
@@ -511,6 +523,7 @@ export function writeModelConfig(input: ModelConfigWrite, dataRoot?: string): St
     temperature: input.temperature,
     egressAck: input.egressAck === true,
     budgetLimitCny: input.budgetLimitCny ?? null,
+    pricePer1kTokensCny: input.pricePer1kTokensCny ?? null,
     updatedAt: new Date().toISOString(),
   };
   // 只落白名单字段：即使调用方多塞了字段（例如 apiKey）也不会进文件。

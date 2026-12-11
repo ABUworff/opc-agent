@@ -75,7 +75,9 @@ export const ModelConfigStatus = Type.Object(
     lastCallAt: Type.Union([Type.String(), Type.Null()]),
     /** 设置页声明的预算上限（人民币元）；未设置为 null */
     budgetLimitCny: Type.Union([Type.Number(), Type.Null()]),
-    /** 已用预算（人民币元）；未配置单价/汇率时无法折算，为 null */
+    /** 单价（人民币元 / 1k tokens）；未设置为 null，此时 budgetUsedCny 也为 null */
+    pricePer1kTokensCny: Type.Union([Type.Number(), Type.Null()]),
+    /** 已用预算（人民币元）= 当日 tokens / 1000 × 单价，四舍五入到分；无单价时为 null */
     budgetUsedCny: Type.Union([Type.Number(), Type.Null()]),
     /** 当日 token 用量（现有 budget_usage.cost 的真实含义） */
     budgetUsedTokens: Type.Union([Type.Number(), Type.Null()]),
@@ -108,6 +110,14 @@ export const ModelConfigInput = Type.Object(
     temperature: Type.Number({ minimum: 0, maximum: 2 }),
     /** 预算上限（人民币元）；null 表示暂不限制 */
     budgetLimitCny: Type.Union([Type.Number({ minimum: 0, maximum: 100000000 }), Type.Null()]),
+    /**
+     * 单价（人民币元 / 1k tokens）；可选，默认空表示“不折算金额”。
+     * 设置后 budgetUsedCny = 当日 tokens / 1000 × 单价（四舍五入到分）。
+     */
+    pricePer1kTokensCny: Type.Optional(Type.Union([
+      Type.Number({ minimum: 0, maximum: 1000 }),
+      Type.Null(),
+    ])),
   },
   { ...meta, $id: 'https://opc.local/schema/model-config-input.json' }
 );
