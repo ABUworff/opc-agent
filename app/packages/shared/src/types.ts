@@ -131,5 +131,10 @@ export interface ToolDefinition<I = unknown, O = unknown> {
   examples?: Array<{ input: unknown; output?: unknown; description?: string }>;
   /** 可选的动作级审批判定；未提供时使用 risk/approval 的工具级策略。 */
   needsApproval?: (input: I, ctx: ToolContext) => boolean;
+  /**
+   * 可选的入参纯校验：在决定「是否需要审批」之前调用，非法入参直接失败，
+   * 不会先挂一条注定无法执行的审批。必须无副作用（不执行、不落库、不发事件）。
+   */
+  preValidateInput?: (input: I) => void;
   run: (input: I, ctx: ToolContext) => Promise<O>;
 }

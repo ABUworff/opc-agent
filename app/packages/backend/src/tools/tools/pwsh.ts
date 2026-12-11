@@ -8,6 +8,8 @@
  * 2. 项目脚本通道（Task 2）：调用方声明 project_script（脚本路径 + 参数白名单 + 期望命令形态），
  *    审批绑定该规范化动作的哈希，批准后只执行这一份 argv；没有声明的调用仍按通道 1 拒绝。
  */
+import fs from 'node:fs';
+import path from 'node:path';
 import { execa } from 'execa';
 import type { ToolContext, ToolDefinition } from '@opc-agent/shared';
 import { PwshInput, PwshOutput } from '@opc-agent/shared';
@@ -78,7 +80,8 @@ export const tool: ToolDefinition<In, Out> = {
     { code: 'E_PWSH_SCRIPT_NOT_FOUND', meaning: '项目脚本不存在、不是普通文件或不在允许根内' },
     { code: 'E_TIMEOUT', meaning: '执行超时' },
     { code: 'E_OUTPUT_TOO_LARGE', meaning: '输出超过上限，显式失败且不返回被截断内容' },
-    { code: 'E_COMMAND_FAILED', meaning: '命令无法启动或执行失败（没有退出码）' },
+    { code: 'E_COMMAND_NOT_FOUND', meaning: '命令无法启动：可执行文件不存在或不在 PATH 内' },
+    { code: 'E_COMMAND_FAILED', meaning: '执行失败且拿不到退出码（非命令缺失）' },
   ],
   retryable: false,
   family: 'command',
@@ -91,6 +94,11 @@ export const tool: ToolDefinition<In, Out> = {
   exposures: ['agent', 'http', 'internal'],
   permissions: ['command.exec'],
   limits: { max_output_bytes: 1024 * 1024, max_timeout_ms: 120_000 },
+  // 声明层纯校验：非法声明在审批判定之前就失败，不产生「批准后必然失败」的审批行。
+  // 复用 normalizeProjectAction，规则只有这一处，不在此另写一套。
+  preValidateInput: (input) => {
+    if (input.project_script) normalizeProjectAction(input.project_script);
+  },
   run: async (input, ctx) => {
     const limits: ExecLimits = {
       timeoutMs: input.timeoutMs ?? 30000,
@@ -149,7 +157,7 @@ async function execute(command: string, args: string[], limits: ExecLimits): Pro
     };
   } catch (err) {
     const e = err as {
-      timedOut?: boolean; isMaxBuffer?: boolean; exitCode?: number;
+      code?: string; timedOut?: boolean; isMaxBuffer?: boolean; exitCode?: number;
       stdout?: string | Uint8Array; stderr?: string | Uint8Array; message?: string;
     };
     if (e.timedOut) throw new Error('E_TIMEOUT: 命令执行超时');
@@ -157,6 +165,11 @@ async function execute(command: string, args: string[], limits: ExecLimits): Pro
     // 否则会被当成正常结果，把被截断的输出冒充成完整输出。
     if (e.isMaxBuffer) {
       throw new Error(`E_OUTPUT_TOO_LARGE: 输出超过上限 ${maxOutputBytes} 字节，已终止且不返回截断内容`);
+    }
+    // 命令根本没启动起来：必须先于退出码分支判断，否则「环境缺可执行文件」会被
+    // 当成「脚本正常执行但退出码非 0」（缺陷 G）。
+    if (commandNotStarted(e, command)) {
+      throw new Error(`E_COMMAND_NOT_FOUND: 命令 ${command} 无法启动（可能未安装或不在 PATH）`);
     }
     if (typeof e.exitCode === 'number') {
       // 非零退出是正常执行结果，返回结构化输出而非抛异常
@@ -169,6 +182,56 @@ async function execute(command: string, args: string[], limits: ExecLimits): Pro
     }
     throw new Error(`E_COMMAND_FAILED: ${e.message ?? '执行失败'}`);
   }
+}
+
+/** cmd.exe 报「命令不存在」的文案；zh-CN 系统按 GBK 输出，见 commandNotStarted 的第三条判断。 */
+const COMMAND_NOT_FOUND_TEXT = [
+  /不是内部或外部命令/,
+  /is not recognized as an internal or external command/i,
+  /command not found/i,
+];
+
+/**
+ * 「命令无法启动」判定（缺陷 G）。
+ * Windows 上 PATH 里找不到裸命令名时，libuv 会兜底交给 cmd.exe 执行，于是缺失命令
+ * 不是 ENOENT，而是 exitCode=1 + cmd 的本地化报错（zh-CN 下还是 GBK 字节，按 utf8
+ * 解码是乱码，文案匹配不可靠）。所以三路判断，任一命中即为「未启动」：
+ *   1. 真实 ENOENT（POSIX、或带路径/盘符的命令）；
+ *   2. stderr 命中 cmd/sh 的「命令不存在」文案（en / zh 且可解码时）；
+ *   3. win32 上该命令根本无法在 PATH + PATHEXT 内解析（与语言环境无关的兜底）。
+ * 判断只认「命令本身不存在」，真实执行后的非零退出不在此列。
+ */
+function commandNotStarted(
+  e: { code?: string; stderr?: string | Uint8Array },
+  command: string,
+): boolean {
+  if (e.code === 'ENOENT') return true;
+  const stderr = decodeLoose(e.stderr);
+  if (COMMAND_NOT_FOUND_TEXT.some((pattern) => pattern.test(stderr))) return true;
+  return process.platform === 'win32' && !resolvesOnPath(command);
+}
+
+/** 错误对象里的输出用于判断，不做上限校验（超限由 isMaxBuffer 分支单独处理） */
+function decodeLoose(value: string | Uint8Array | undefined): string {
+  return typeof value === 'string' ? value : Buffer.from(value ?? []).toString('utf8');
+}
+
+/** 裸命令名能否在 PATH + PATHEXT 内解析；带分隔符的形态走不到 cmd 兜底，交给 ENOENT 判断。 */
+function resolvesOnPath(command: string): boolean {
+  if (!command || command.includes('/') || command.includes('\\')) return true;
+  const extensions = (process.env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean);
+  const names = extensions.some((ext) => command.toLowerCase().endsWith(ext.toLowerCase()))
+    ? [command]
+    : extensions.map((ext) => command + ext);
+  return (process.env.PATH ?? '')
+    .split(path.delimiter)
+    .filter(Boolean)
+    .some((dir) => {
+      const base = dir.replace(/^"|"$/g, '');
+      return names.some((name) => {
+        try { return fs.statSync(path.join(base, name)).isFile(); } catch { return false; }
+      });
+    });
 }
 
 /** 解码命令输出；超限显式失败（绝不返回半截内容冒充完整输出） */

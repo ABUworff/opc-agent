@@ -11,12 +11,14 @@
  * - 审批不能兑换任意命令执行：批准过的 `node -e` 依旧 E_COMMAND_ARGS_NOT_ALLOWED
  *
  * 验收范围：**只有 node 通道**（`.mjs` 脚本经 `node <script> <args>`）。
- * `.ps1`（`pwsh -NoProfile -NonInteractive -File`）**未在真机 pwsh 验收**（本机 PowerShell
- * 执行策略受限），本脚本不覆盖，任何报告里都不得写成“已支持 .ps1”。
+ * `.ps1`（`pwsh -NoProfile -NonInteractive -File`）**未在真机 pwsh 验收**（本机无 PowerShell 7，
+ * 只有 Windows PowerShell 5.1；与执行策略无关），本脚本只覆盖 `.ps1` 的两件事：
+ * 非法声明不建审批、命令缺失明确报 E_COMMAND_NOT_FOUND。任何报告里都不得写成“已支持 .ps1”。
  *
  * 运行：node --import tsx scripts/smoke-pwsh-project.mjs（app 目录）
  */
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -251,25 +253,29 @@ expectInvokeError(
 assert.deepEqual(markerLines(), ['first'], '重放不得产生新的副作用');
 ok('重放被拒且不产生第二个副作用');
 
-// 10. 审批到了执行阶段也救不了不在白名单的参数：run 内再校验一次并终结审批。
-const badArgDeferred = await invokeModule.invokeByName('pwsh', projectInput({ args: ['--evil=1'] }), {
-  ...baseOpts, runId: `${runA}-badarg`,
-});
-const badArgId = approvalIdOf(badArgDeferred);
-assert.ok(badArgId, badArgDeferred.error?.message);
-const badArgApproval = service.getApproval(tenantA, badArgId);
-service.decideApproval(tenantA, badArgId, owner, 'approved', '执行非法参数探针', badArgApproval.action_hash);
-expectInvokeError(
-  await invokeModule.invokeByName('pwsh', projectInput({ args: ['--evil=1'] }), {
-    ...baseOpts, runId: `${runA}-badarg`, approvalId: badArgId,
-  }),
-  'E_PWSH_ARG_NOT_ALLOWED',
-  '批准后参数仍不在白名单则执行前拒绝',
+// 10. 执行层独立复核（不依赖 invoke/审批）：直连 tool.run 也拒绝非法声明。
+// 缺陷 F 之后，非法参数再也拿不到审批（见第 13 项），所以这里守的是第二道防线本身：
+// 执行路径自己重新规范化，绕过统一执行器也拦得住，且零副作用。
+const directTool = registry.getTool('pwsh');
+const legacyCtx = {
+  sessionId: sessionA,
+  tenantId: tenantA,
+  tenantDir: path.join(dataRoot, 'tenants', tenantA),
+  emit: () => {},
+};
+await assert.rejects(
+  Promise.resolve().then(() => directTool.run(projectInput({ args: ['--evil=1'] }), legacyCtx)),
+  /E_PWSH_ARG_NOT_ALLOWED/,
+  '直连 tool.run 必须拒绝白名单外参数',
 );
-assert.equal(fs.existsSync(marker), true);
-assert.deepEqual(markerLines(), ['first'], '非法参数不得产生副作用');
-assert.equal(service.getApproval(tenantA, badArgId).execution_status, 'failed');
-ok('审批不能放行白名单外参数：执行阶段再次校验并记为 failed');
+ok('执行层独立复核：直连 tool.run 绕过 invoke 也拒绝参数不在白名单的声明');
+await assert.rejects(
+  Promise.resolve().then(() => directTool.run(projectInput({ path: scriptPath }), legacyCtx)),
+  /E_PWSH_ACTION_INVALID/,
+  '直连 tool.run 必须拒绝绝对路径声明',
+);
+assert.deepEqual(markerLines(), ['first'], '执行层拒绝非法声明时 marker 未被追加');
+ok('执行层独立复核：直连 tool.run 也拒绝非法路径声明，零副作用');
 
 // 11. 脚本不存在：批准了也只得到 E_PWSH_SCRIPT_NOT_FOUND。
 const missingDeferred = await invokeModule.invokeByName('pwsh', projectInput({ path: 'scripts/missing.mjs' }), {
@@ -304,6 +310,123 @@ expectInvokeError(
   '批准后的 node -e 仍被参数级授权拒绝（不放开任意命令执行）',
 );
 ok('审批通道没有放开任意命令执行：node -e 即批准也被拒');
+
+// ────────── 缺陷 F：非法声明不得先挂出一条注定失败的审批 ──────────
+// 修法在 invoke.ts：工具自带的 preValidateInput 钩子早于「是否需要审批」执行，
+// 只调 normalizeProjectAction（纯函数，不执行、不落库），错误码沿用它的原码。
+const approvalCount = () => db.getDb().sqlite.prepare(
+  'SELECT COUNT(*) AS n FROM approvals WHERE tenant_id = ?'
+).get(tenantA).n;
+
+/** 非法声明：必须在 invoke 阶段直接失败，且 approvals 零新增。 */
+async function expectRejectedWithoutApproval(code, slug, input, label) {
+  const before = approvalCount();
+  const result = await invokeModule.invokeByName('pwsh', input, { ...baseOpts, runId: `${runA}-f-${slug}` });
+  assert.equal(result.ok, false, `${label}：invoke 应失败，实际 ${JSON.stringify(result).slice(0, 400)}`);
+  assert.equal(result.error.code, code, `${label}：${JSON.stringify(result.error)}`);
+  assert.match(result.error.message, new RegExp(code), `${label}：错误信息应带 ${code}`);
+  assert.equal(approvalCount(), before, `${label}：非法声明不得生成审批行`);
+}
+
+// 13. 非法参数不再建审批（修前：先 E_APPROVAL_REQUIRED 挂审批，批准后才报错）。
+const markerBeforeF = markerLines().length;
+await expectRejectedWithoutApproval(
+  'E_PWSH_ARG_NOT_ALLOWED', 'arg',
+  projectInput({ args: [`--marker=${marker}`, '-Evil=1'] }),
+  '非法参数 -Evil=1',
+);
+assert.equal(markerLines().length, markerBeforeF, '非法参数零副作用');
+ok('缺陷 F：参数不在 args_allowlist 时直接 E_PWSH_ARG_NOT_ALLOWED，approvals 零新增、零副作用');
+
+// 14. 四类非法路径声明同样不建审批。
+for (const [slug, label, override] of [
+  ['abs', '绝对路径', { path: scriptPath }],
+  ['dotdot', '.. 逃逸', { path: '../escape.mjs' }],
+  ['ext', '非脚本扩展名', { path: 'scripts/notes.txt' }],
+  ['runner', 'runner 与扩展名冲突', { runner: 'pwsh' }],
+]) {
+  await expectRejectedWithoutApproval('E_PWSH_ACTION_INVALID', slug, projectInput(override), label);
+}
+ok('缺陷 F：绝对路径 / .. 逃逸 / 非脚本扩展名 / runner 冲突都直接 E_PWSH_ACTION_INVALID，approvals 零新增');
+
+// 15. 合法声明的行为完全不变：仍先挂审批，批准后正常执行。
+const approvalCountBeforeLegal = approvalCount();
+const legalArgs = [`--marker=${marker}`, '--tag=legal'];
+const legalInput = {
+  command: 'node', args: [],
+  project_script: { ...declaration, args: legalArgs },
+};
+const legalDeferred = await invokeModule.invokeByName('pwsh', legalInput, { ...baseOpts, runId: `${runA}-f-legal` });
+assert.equal(legalDeferred.ok, false, JSON.stringify(legalDeferred).slice(0, 400));
+assert.equal(legalDeferred.error.code, 'E_APPROVAL_REQUIRED', JSON.stringify(legalDeferred.error));
+assert.equal(approvalCount(), approvalCountBeforeLegal + 1, '合法声明必须恰好挂出一条审批');
+const legalId = approvalIdOf(legalDeferred);
+assert.ok(legalId, legalDeferred.error?.message);
+service.decideApproval(tenantA, legalId, owner, 'approved', '合法声明执行探针',
+  service.getApproval(tenantA, legalId).action_hash);
+const legalExecuted = await invokeModule.invokeByName('pwsh', legalInput, {
+  ...baseOpts, runId: `${runA}-f-legal`, approvalId: legalId,
+});
+assert.equal(legalExecuted.ok, true, JSON.stringify(legalExecuted).slice(0, 400));
+assert.equal(legalExecuted.output.exitCode, 0);
+assert.deepEqual(JSON.parse(legalExecuted.output.stdout).argv, legalArgs);
+assert.equal(markerLines().at(-1), 'legal', '合法声明批准后按声明执行一次');
+assert.equal(service.getApproval(tenantA, legalId).execution_status, 'completed');
+ok('缺陷 F 只改非法路径：合法声明照旧 E_APPROVAL_REQUIRED → 批准 → 正常执行');
+
+// 16. 缺陷 G：命令缺失必须明确报 E_COMMAND_NOT_FOUND，不是 ok=true + exitCode=1；
+//     反方向（真实执行、退出码非 0）必须保持结构化输出，不能被误判成「命令未启动」。
+const ps1ScriptPath = path.join(dataRoot, 'scripts', 'probe.ps1');
+fs.writeFileSync(ps1ScriptPath, 'Write-Output "probe"\n', 'utf8');
+const ps1Input = {
+  command: 'pwsh', args: [],
+  project_script: { path: 'scripts/probe.ps1', args: ['-Tag=probe'], args_allowlist: ['-Tag=*'] },
+};
+const ps1Deferred = await invokeModule.invokeByName('pwsh', ps1Input, { ...baseOpts, runId: `${runA}-f-ps1` });
+assert.equal(ps1Deferred.ok, false, JSON.stringify(ps1Deferred).slice(0, 400));
+assert.equal(ps1Deferred.error.code, 'E_APPROVAL_REQUIRED', JSON.stringify(ps1Deferred.error));
+const ps1Id = approvalIdOf(ps1Deferred);
+assert.ok(ps1Id, ps1Deferred.error?.message);
+service.decideApproval(tenantA, ps1Id, owner, 'approved', 'pwsh 命令缺失探针',
+  service.getApproval(tenantA, ps1Id).action_hash);
+
+const pwshProbe = spawnSync('pwsh', ['-NoProfile', '-NonInteractive', '-Command', 'exit 0'], { encoding: 'utf8' });
+const pwshAvailable = pwshProbe.status === 0;
+const ps1Run = await invokeModule.invokeByName('pwsh', ps1Input, {
+  ...baseOpts, runId: `${runA}-f-ps1`, approvalId: ps1Id,
+});
+if (pwshAvailable) {
+  // 本机装了 pwsh 时缺陷 G 触发不了，只能跳过这一方向，并说明为什么跳过。
+  console.log('  · 说明：本机存在 pwsh（probe status=0），跳过 E_COMMAND_NOT_FOUND 断言；'
+    + '缺陷 G 只在命令无法启动时触发');
+  assert.equal(ps1Run.ok, true, JSON.stringify(ps1Run).slice(0, 400));
+} else {
+  assert.equal(ps1Run.ok, false, `命令缺失不得返回 ok=true：${JSON.stringify(ps1Run).slice(0, 400)}`);
+  assert.equal(ps1Run.error.code, 'E_COMMAND_NOT_FOUND', JSON.stringify(ps1Run.error));
+  assert.match(ps1Run.error.message, /pwsh 无法启动/);
+}
+
+const exit3ScriptPath = path.join(dataRoot, 'scripts', 'exit3.mjs');
+fs.writeFileSync(exit3ScriptPath, 'console.error("boom");\nprocess.exit(3);\n', 'utf8');
+const exit3Input = {
+  command: 'node', args: [],
+  project_script: { path: 'scripts/exit3.mjs', runner: 'node', args: [], args_allowlist: ['--none=*'] },
+};
+const exit3Deferred = await invokeModule.invokeByName('pwsh', exit3Input, { ...baseOpts, runId: `${runA}-f-exit3` });
+assert.equal(exit3Deferred.error?.code, 'E_APPROVAL_REQUIRED', JSON.stringify(exit3Deferred).slice(0, 400));
+const exit3Id = approvalIdOf(exit3Deferred);
+assert.ok(exit3Id, exit3Deferred.error?.message);
+service.decideApproval(tenantA, exit3Id, owner, 'approved', '非零退出探针',
+  service.getApproval(tenantA, exit3Id).action_hash);
+const exit3 = await invokeModule.invokeByName('pwsh', exit3Input, {
+  ...baseOpts, runId: `${runA}-f-exit3`, approvalId: exit3Id,
+});
+assert.equal(exit3.ok, true, `真实执行的非零退出必须仍是结构化输出：${JSON.stringify(exit3).slice(0, 400)}`);
+assert.equal(exit3.output.exitCode, 3, '真实执行的退出码必须原样返回');
+assert.match(exit3.output.stderr, /boom/);
+ok(pwshAvailable
+  ? '缺陷 G：真实执行退出码非 0 仍是结构化输出（本机有 pwsh，命令缺失方向按说明跳过）'
+  : '缺陷 G：命令缺失抛 E_COMMAND_NOT_FOUND（不是 ok=true+exitCode=1），真实执行退出码非 0 仍返回结构化输出');
 
 console.log(`\n[pwsh-project] ${passed} 项断言场景全部通过；dataRoot=${dataRoot}`);
 db.closeDb();
