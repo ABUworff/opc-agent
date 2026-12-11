@@ -665,12 +665,14 @@
       });
     });
   }
-  function pageBanner() {
+  /* heading 为空 → 页面顶部横幅（整页都是原型）；有 heading → 真实面板下方、原型区上方的横幅 */
+  function pageBanner(heading) {
     var b = h("div", "page-banner");
     b.appendChild(unwiredPill());
     var txt = h("div", "pb-txt");
+    if (heading) txt.appendChild(h("b", "pb-title", heading));
     txt.appendChild(h("span", null, UNWIRED_TIP));
-    txt.appendChild(h("span", "pb-sub", "原型示例数据，改动只在本机生效"));
+    if (!heading) txt.appendChild(h("span", "pb-sub", "原型示例数据，改动只在本机生效"));
     b.appendChild(txt);
     return b;
   }
@@ -1591,6 +1593,8 @@
       realHost.id = "modelRealPanel";
       realHost.appendChild(window.OPC_MODEL_PANEL.render(realCtx));
       box.appendChild(realHost);
+      /* 横幅落在真实面板下方、原型区上方：说明下面这些才是原型示例 */
+      box.appendChild(pageBanner("以下为原型示例数据"));
       window.OPC_MODEL_PANEL.ensureLoaded(realCtx);
     }
     var proto = h("div", "block-unwired");

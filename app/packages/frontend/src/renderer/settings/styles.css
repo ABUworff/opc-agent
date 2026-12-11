@@ -443,6 +443,7 @@ input:focus,select:focus{outline:none}
 /* 页面级：当前 tab 里没有任何真接后端的行 */
 .page-banner{display:flex;align-items:flex-start;gap:10px;padding:10px 12px;margin-bottom:var(--sp-4);border:1px solid var(--line);border-left:3px solid var(--warn);border-radius:var(--r-s);background:var(--warn-soft)}
 .pb-txt{display:flex;flex-direction:column;gap:3px;font-size:12px;line-height:1.5;color:var(--ink)}
+.pb-title{font-size:12.5px;font-weight:600;color:var(--ink)}
 .pb-sub{font-size:11px;color:var(--ink-2)}
 
 /* 含标注行的面板放开裁切，否则纯 CSS tooltip 会被 overflow:hidden 吃掉；
