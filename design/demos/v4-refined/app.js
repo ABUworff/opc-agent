@@ -5,7 +5,7 @@
   var D = OWNER.data, R = OWNER.rules;
   var ui = { conv: 'emp:huoke', query: '', cur: null, detail: null, open: {}, form: {}, more: {}, pop: null,
     page: 'chat', theme: 'light', zoom: 0.75, quick: false, themeFlash: false, badge: true, daily: true, budget: true,
-    desk: null, obxFilter: 'pending', obxPage: 0, obxDir: 'filter', swMenu: false, bdSection: null, range: '7',
+    desk: null, officeView: 'flat', obxFilter: 'pending', obxPage: 0, obxDir: 'filter', swMenu: false, bdSection: null, range: '7',
     qSec: {}, heatPop: true, heatHovered: null, deck: {} };
   var PAGES = { '消息': 'chat', '办公室': 'office', '看板': 'board', '设置': 'settings' };
   var ICON = {
@@ -1487,11 +1487,32 @@
     h += '<section>' + eventsHtml() + '</section>';
     return h + '</aside>';
   }
+  /* 办公室有平面和立体两种看法。两边坐标同一套（desks[].x/y 是百分比），
+     立体视图在 three.js 里按房间尺寸换算成世界坐标，切视图时工位不会错位。 */
   function officeHtml() {
+    var is3d = ui.officeView === '3d';
     return '<div class="office"><div class="stage">' +
       '<div class="stage-title">办公室 · ' + onDutyCount() + ' 人在岗 / ' + D.desks.length + ' 个工位</div>' +
-      '<div class="floor"><img src="assets/office-floor.jpg" alt="办公室平面底图">' +
-      D.desks.map(deskHtml).join('') + '</div></div>' + officeDockHtml() + '</div>';
+      '<div class="o3d-bar">' +
+      '<div class="vswitch" role="group" aria-label="办公室视图">' +
+      '<button type="button" data-act="office-view" data-view="3d" class="' + (is3d ? 'on' : '') + '" aria-pressed="' + (is3d ? 'true' : 'false') + '">立体</button>' +
+      '<button type="button" data-act="office-view" data-view="flat" class="' + (is3d ? '' : 'on') + '" aria-pressed="' + (is3d ? 'false' : 'true') + '">平面</button>' +
+      '</div>' +
+      (is3d ? '<div class="vswitch" role="group" aria-label="视角">' +
+        '<button type="button" data-act="office-cam" data-cam="iso">斜视</button>' +
+        '<button type="button" data-act="office-cam" data-cam="top">俯视</button>' +
+        '<button type="button" data-act="office-cam" data-cam="eye">平视</button>' +
+        '</div>' : '') +
+      (is3d ? '<div class="vswitch" role="group" aria-label="老板机位">' +
+        '<button type="button" data-act="office-cam" data-cam="boss">跟老板</button>' +
+        '<button type="button" data-act="office-cam" data-cam="pov">老板视角</button>' +
+        '</div>' : '') +
+      (is3d ? '<span class="o3d-hint">立体版按部门分区重排，和平面底图的排布不同</span>' : '') +
+      '</div>' +
+      (is3d ? '<div class="o3d" id="office3d"></div>'
+        : '<div class="floor"><img src="assets/office-floor.jpg" alt="办公室平面底图">' +
+          D.desks.map(deskHtml).join('') + '</div>') +
+      '</div>' + officeDockHtml() + '</div>';
   }
   function deskClick(id) {
     var d = deskOf(id);
@@ -1499,6 +1520,26 @@
     ui.desk = id;
     if (d.emp) { gotoChat('emp:' + d.emp); return; }
     renderPage();
+  }
+  /* 立体视图（three.js）的桥：办公室的数据口径只有这一份，平面和立体读的是同一个 D.desks */
+  window.OwnerDesk = {
+    desks: D.desks, staff: D.staff,
+    name: deskName, sub: deskSub, dept: deptNameOf,
+    pending: deskPending, why: deskWhy,
+    selected: function () { return ui.desk; },
+    select: function (id) { ui.desk = id; renderPage(); },
+    openConv: function (emp) { gotoChat('emp:' + emp); }
+  };
+  /* 立体视图的挂载：换页或切视图时收放 canvas。同一个 canvas 换个爹，WebGL 上下文不丢，视角也留着 */
+  function syncOffice3D() {
+    if (!window.Office3D) return;
+    if (ui.page === 'office' && ui.officeView === '3d') {
+      window.Office3D.mount($('office3d'));
+      window.Office3D.refresh();
+      window.Office3D.select(ui.desk);
+    } else {
+      window.Office3D.unmount();
+    }
   }
 
   /* ── 看板：一页三段（待发箱·拍板 / 任务看板 / 预算与判据） ── */
@@ -1867,13 +1908,14 @@
   function renderPage() {
     var el = $('page');
     if (!el) return;
-    if (ui.page === 'chat') { el.className = 'page'; el.innerHTML = ''; return; }
+    if (ui.page === 'chat') { el.className = 'page'; el.innerHTML = ''; syncOffice3D(); return; }
     var top = el.scrollTop;
     var oldBox = el.querySelector('.obx-card') || el.querySelector('.bd-empty');
     var oldH = oldBox ? oldBox.offsetHeight : 0;
     el.className = 'page' + (ui.page === 'office' ? ' page--office' : '');
     el.innerHTML = ui.page === 'settings' ? settingsHtml() : (ui.page === 'office' ? officeHtml() : boardHtml());
     el.scrollTop = top;
+    syncOffice3D();
     if (ui.page === 'board') {
       requestAnimationFrame(spySection);
       animCardHeight(oldH);
@@ -2094,6 +2136,8 @@
       else if (a === 'close-detail') { closeDetail(); }
       else if (a === 'desk') { deskClick(t.dataset.id); }
       else if (a === 'seat') { ui.desk = t.dataset.id; renderPage(); }
+      else if (a === 'office-view') { ui.officeView = t.dataset.view; renderPage(); }
+      else if (a === 'office-cam') { if (window.Office3D) window.Office3D.preset(t.dataset.cam); }
       else if (a === 'desk-conv') { gotoChat('emp:' + t.dataset.id); }
       else if (a === 'obx-filter') { ui.obxFilter = t.dataset.id; ui.obxPage = 0; ui.obxDir = 'filter'; ui.swMenu = false; renderPage(); }
       else if (a === 'obx-step') { ui.obxFilter = t.dataset.id; ui.obxPage = 0; ui.obxDir = 'filter'; ui.swMenu = false; renderPage(); }

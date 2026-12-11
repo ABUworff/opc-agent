@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>办公室 · 立体视图（three.js）</title>
+<link rel="stylesheet" href="styles.css">
+<style>
+/* 独立 demo 页：只借 styles.css 的设计令牌，版式自己写 */
+html{zoom:1}
+body{background:#0C0F13;color:var(--ink);overflow:hidden}
+.page3d{height:100vh;display:flex;flex-direction:column}
+.hd3{flex:none;display:flex;align-items:baseline;gap:var(--sp-3);padding:var(--sp-4) var(--sp-5);border-bottom:1px solid var(--line);background:var(--panel)}
+.hd3 h1{font-size:15px;font-weight:var(--w-strong);letter-spacing:.02em}
+.hd3 p{font-size:12.5px;color:var(--ink-3)}
+.hd3 .tag{margin-left:auto;font-size:11.5px;color:var(--ink-3);border:1px solid var(--line);border-radius:var(--r-pill);padding:2px 10px}
+.body3{flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,1fr) 340px}
+.stage3d{position:relative;min-width:0;padding:52px var(--sp-5) var(--sp-5);background:#08090C}
+.stage3d .o3d{top:0;bottom:0;left:var(--sp-5);right:var(--sp-5);position:absolute;border-radius:var(--r-l)}
+.side3{min-height:0;overflow:auto;border-left:1px solid var(--line);background:var(--panel);padding:var(--sp-5)}
+.side3 h3{font-size:11px;letter-spacing:.1em;color:var(--ink-3);font-weight:var(--w-mid);margin-bottom:var(--sp-2)}
+.side3 section+section{margin-top:var(--sp-6)}
+.zhead{display:flex;align-items:baseline;gap:var(--sp-2);margin:var(--sp-4) 0 var(--sp-2);padding-bottom:var(--sp-2);border-bottom:1px solid var(--line-2)}
+.zhead i{width:8px;height:8px;border-radius:50%;display:inline-block;align-self:center}
+.zhead b{font-size:12.5px;font-weight:var(--w-strong);color:var(--ink)}
+.zhead span{font-size:10.5px;letter-spacing:.08em;color:var(--ink-4)}
+.zhead:first-child{margin-top:0}
+.row3{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:var(--sp-3);width:100%;padding:var(--sp-2) var(--sp-3);border-radius:var(--r-m);border:1px solid transparent;text-align:left}
+.row3:hover{background:var(--panel-2)}
+.row3.on{background:var(--panel-2);border-color:var(--hover-line)}
+.row3 .who b{display:block;font-size:13px;font-weight:var(--w-strong);color:var(--ink)}
+.row3 .who span{font-size:11.5px;color:var(--ink-3)}
+.row3 .n{font-size:12px;color:var(--seal);font-weight:var(--w-strong)}
+.av3{width:22px;height:22px;border-radius:var(--r-s);display:grid;place-items:center;font-size:11px;font-weight:var(--w-strong);color:#fff}
+.av3.blue{background:var(--av-blue)}
+.av3.seal{background:var(--av-seal)}
+.av3.off{background:transparent;border:1px dashed var(--ink-4)}
+.note3{font-size:12px;line-height:1.7;color:var(--ink-2);background:var(--panel-2);border:1px solid var(--line-2);border-radius:var(--r-m);padding:var(--sp-3);margin-top:var(--sp-2)}
+.note3 b{color:var(--ink);font-weight:var(--w-strong)}
+.note3 .cond{margin-top:var(--sp-2);color:var(--ink-3);font-size:11.5px}
+.hint3{font-size:11.5px;color:var(--ink-3);line-height:1.9}
+.hint3 kbd{margin:0 2px}
+.toast3{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);background:var(--toast-bg);color:var(--toast-ink);font-size:13px;padding:8px 16px;border-radius:var(--r-pill);box-shadow:var(--sh-2);opacity:0;pointer-events:none;transition:opacity .18s,transform .18s;z-index:60}
+.toast3.on{opacity:1;transform:translateX(-50%) translateY(-4px)}
+.av3.gold{background:linear-gradient(135deg,#D2A44E,#8A6522)}
+.row3 .n.where{color:var(--ink-3);font-weight:var(--w-mid);font-size:11px}
+.row3.bossrow{border-color:rgba(240,196,106,.34);background:rgba(240,196,106,.06)}
+.row3.bossrow:hover{background:rgba(240,196,106,.13)}
+@media (max-width:900px){.body3{grid-template-columns:minmax(0,1fr)} .side3{display:none}}
+</style>
+</head>
+<body>
+<div class="page3d">
+  <header class="hd3">
+    <h1>办公室 · 立体视图</h1>
+    <p>three.js 渲染 · 一层真实写字楼 · 八个分区 / 六个工位 · 走廊 · 落地窗 · 墙面奋斗标语</p>
+    <span class="tag">独立 demo · 未接入产品</span>
+  </header>
+  <div class="body3">
+    <main class="stage3d">
+      <div class="o3d-bar" style="left:var(--sp-5);right:var(--sp-5)">
+        <div class="vswitch" role="group" aria-label="视角">
+          <button type="button" class="on" data-cam="iso">斜视</button>
+          <button type="button" data-cam="top">俯视</button>
+          <button type="button" data-cam="eye">平视</button>
+        </div>
+        <div class="vswitch" role="group" aria-label="老板机位">
+          <button type="button" data-cam="boss">跟老板</button>
+          <button type="button" data-cam="pov">老板视角</button>
+        </div>
+      </div>
+      <div class="o3d" id="office3d"></div>
+    </main>
+    <aside class="side3">
+      <section>
+        <h3>在场</h3>
+        <button class="row3 bossrow" type="button" id="bossRow">
+          <span class="av3 gold">老</span>
+          <span class="who"><b>老板</b><span>在办公室里走动</span></span>
+          <span class="n where" id="bossWhere">门厅</span>
+        </button>
+      </section>
+      <section>
+        <h3>工位</h3>
+        <div id="seatList"></div>
+      </section>
+      <section id="detailBox"></section>
+      <section>
+        <h3>怎么看</h3>
+        <div class="hint3">
+          拖动 = 转视角 · 滚轮 = 缩放<br>
+          点工位 = 选中（右侧出卡片）<br>
+          双击在岗工位 = 进该员工会话<br>
+          俯视视角 = 看整层楼的动线与分区<br>
+          跟老板 = 第三人称跟拍，老板自己会走<br>
+          老板视角 = 老板的第一人称，拖动可转头
+        </div>
+      </section>
+    </aside>
+  </div>
+</div>
+<div class="toast3" id="toast3" role="status" aria-live="polite"></div>
+<script src="vendor/three.min.js"></script>
+<script src="data.js"></script>
+<script src="office3d.js"></script>
+<script>
+(function () {
+  var D = window.OWNER.data;
+  function deptOf(id) { return D.depts.filter(function (d) { return d.id === id; })[0]; }
+  function cardsOf(conv) {
+    var out = [];
+    conv.items.forEach(function (it) {
+      if (it.t === 'card') out.push(D.cards[it.id]);
+      else if (it.t === 'group') out = out.concat(it.ids.map(function (id) { return D.cards[id]; }));
+    });
+    return out;
+  }
+  function countOf(conv) {
+    var c = { pending: 0, approved: 0, rejected: 0, sent: 0 };
+    cardsOf(conv).forEach(function (k) { c[k.state]++; });
+    return c;
+  }
+  function pendingOf(emp) { return countOf(D.convs['emp:' + emp]).pending; }
+  function deskName(d) {
+    if (d.emp) return D.staff[d.emp].name;
+    if (d.label) return d.label;
+    var dp = deptOf(d.dept);
+    return dp ? dp.name : '空工位';
+  }
+  function deskSub(d) {
+    if (d.emp) { var dp = deptOf(D.staff[d.emp].dept); return dp ? dp.name : ''; }
+    return '未派驻';
+  }
+  function deskWhy(d) {
+    var conv = d.dept ? D.convs['dept:' + d.dept] : null;
+    if (conv) {
+      var it = conv.items.filter(function (x) { return x.t === 'empty'; })[0];
+      if (it) return { reason: it.reason, cond: it.cond };
+    }
+    return { reason: d.why || '这个工位还没有派驻员工。', cond: '' };
+  }
+  function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
+  var selected = null;
+  var toastTimer = 0;
+  var curCam = 'iso';
+  function setCam(cam) {
+    curCam = cam;
+    [].slice.call(document.querySelectorAll('[data-cam]')).forEach(function (x) {
+      x.classList.toggle('on', x.getAttribute('data-cam') === cam);
+    });
+  }
+  function toast(msg) {
+    var el = document.getElementById('toast3');
+    el.textContent = msg;
+    el.classList.add('on');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { el.classList.remove('on'); }, 2400);
+  }
+  /* 立体视图的数据桥：口径与 V4 精修版完全一致（同一份 data.js） */
+  window.OwnerDesk = {
+    desks: D.desks, staff: D.staff,
+    name: deskName, sub: deskSub,
+    dept: function (id) { var d = deptOf(id); return d ? d.name : ''; },
+    pending: function (d) { return d.emp ? pendingOf(d.emp) : 0; },
+    why: deskWhy,
+    selected: function () { return selected; },
+    select: function (id) { selected = id; render(); if (window.Office3D) window.Office3D.select(id); },
+    openConv: function (emp) { toast('正式版双击「' + D.staff[emp].name + '」会进入该员工的会话'); }
+  };
+  function render() {
+    var on = D.desks.filter(function (d) { return !!d.emp; }).length;
+    var pend = Object.keys(D.convs).reduce(function (n, id) { return n + countOf(D.convs[id]).pending; }, 0);
+    var html = '';
+    var zones = (window.Office3D && window.Office3D.zones) || [];
+    function deskRow(d) {
+      var emp = !!d.emp, s = emp ? D.staff[d.emp] : null, p = emp ? pendingOf(d.emp) : 0;
+      return '<button class="row3' + (selected === d.id ? ' on' : '') + '" type="button" data-desk="' + d.id + '">' +
+        (emp ? '<span class="av3 ' + (s.color || '') + '">' + esc(s.initial) + '</span>' : '<span class="av3 off"></span>') +
+        '<span class="who"><b>' + esc(deskName(d)) + '</b><span>' + esc(emp ? deskSub(d) : '未派驻') + '</span></span>' +
+        (p ? '<span class="n">' + p + '</span>' : '<span></span>') +
+        '</button>';
+    }
+    zones.forEach(function (z) {
+      var mine = D.desks.filter(function (d) { return z.desks.indexOf(d.id) >= 0; });
+      if (!mine.length) return;
+      html += '<div class="zhead"><i style="background:' + z.tone + '"></i><b>' + esc(z.name) + '</b><span>' + esc(z.en) + '</span></div>';
+      mine.forEach(function (d) { html += deskRow(d); });
+    });
+    var others = D.desks.filter(function (d) {
+      return !zones.some(function (z) { return z.desks.indexOf(d.id) >= 0; });
+    });
+    others.forEach(function (d) { html += deskRow(d); });
+    document.getElementById('seatList').innerHTML = html;
+    var box = document.getElementById('detailBox');
+    var sel = selected ? D.desks.filter(function (d) { return d.id === selected; })[0] : null;
+    if (!sel) {
+      box.innerHTML = '<h3>当前</h3><div class="note3">在岗 <b>' + on + ' / ' + D.desks.length + '</b> 个工位 · 待拍板 <b>' + pend + '</b> 项<br>点一个工位看详情。</div>';
+      return;
+    }
+    if (sel.emp) {
+      var st = D.staff[sel.emp], pp = pendingOf(sel.emp);
+      box.innerHTML = '<h3>当前</h3><div class="note3"><b>' + esc(st.name) + ' · ' + esc(deskSub(sel)) + '</b><br>' +
+        esc(sel.note || '在岗') + '<br>' + (pp ? '待你拍板 <b>' + pp + '</b> 项' : '今天没有要你拍板的事') + '</div>';
+    } else {
+      var w = deskWhy(sel);
+      box.innerHTML = '<h3>当前</h3><div class="note3"><b>' + esc(sel.full || deskName(sel)) + ' · 未派驻</b><br>' + esc(w.reason) +
+        (w.cond ? '<div class="cond">' + esc(w.cond) + '</div>' : '') + '</div>';
+    }
+  }
+  document.addEventListener('click', function (e) {
+    var row = e.target.closest('[data-desk]');
+    if (row) { window.OwnerDesk.select(row.getAttribute('data-desk')); return; }
+    var brow = e.target.closest('#bossRow');
+    if (brow) {
+      setCam('boss');
+      window.Office3D.preset('boss');
+      toast('镜头跟在老板身后 · 拖动可以绕着他看');
+      return;
+    }
+    var cam = e.target.closest('[data-cam]');
+    if (cam) {
+      setCam(cam.getAttribute('data-cam'));
+      window.Office3D.preset(curCam);
+    }
+  });
+  /* 侧栏实时显示老板此刻在哪 */
+  function tickBoss() {
+    var el = document.getElementById('bossWhere');
+    if (!el || !window.Office3D || !window.Office3D.bossWhere) return;
+    var w = window.Office3D.bossWhere();
+    if (w) el.textContent = w;
+  }
+  render();
+  window.Office3D.mount(document.getElementById('office3d'));
+  setInterval(tickBoss, 600);
+  window.Office3D.select(selected);
+})();
+</script>
+</body>
+</html>

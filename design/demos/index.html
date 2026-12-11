@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Owner 前端粗稿 · 5 版对比</title>
+<style>
+:root{
+  --bg:#FBFBFA; --card:#FFFFFF; --ink:#18181A; --ink2:#5A5A60; --ink3:#90909A; --line:#E6E6E3;
+  --font:"Microsoft YaHei UI","Microsoft YaHei","PingFang SC",system-ui,sans-serif;
+  --mono:"Cascadia Mono","Consolas",ui-monospace,monospace;
+}
+*,*::before,*::after{box-sizing:border-box}
+body{margin:0;font-family:var(--font);font-size:14px;line-height:1.65;color:var(--ink);background:var(--bg);-webkit-font-smoothing:antialiased}
+.wrap{max-width:1040px;margin:0 auto;padding:56px 24px 72px}
+h1{font-size:24px;font-weight:700;letter-spacing:-.01em;margin:0 0 8px}
+.lede{color:var(--ink2);max-width:640px;margin:0 0 8px}
+.note{font-size:13px;color:var(--ink3);margin:0 0 32px}
+.refined{margin:0 0 24px;padding:12px 16px;background:#fff;border:1px solid var(--line);border-radius:12px;font-size:13.5px}
+.refined a{color:inherit;font-weight:600}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:16px}
+a.v{display:block;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:20px;text-decoration:none;color:inherit;transition:border-color .15s,transform .15s}
+a.v:hover{border-color:var(--ink3);transform:translateY(-2px)}
+a.v:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+.no{font-family:var(--mono);font-size:12px;color:var(--ink3)}
+a.v h2{font-size:18px;margin:4px 0 8px}
+.tags{font-size:12px;color:var(--ink2);margin-bottom:10px}
+a.v p{margin:0 0 14px;color:var(--ink2);font-size:13.5px}
+.sw{display:flex;gap:6px}
+.sw i{width:22px;height:22px;border-radius:6px;border:1px solid rgba(0,0,0,.08)}
+.open{margin-top:14px;font-size:12px;color:var(--ink3)}
+.how{margin-top:40px;padding-top:20px;border-top:1px solid var(--line);font-size:13px;color:var(--ink2)}
+.how b{color:var(--ink)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Owner 前端粗稿 · 5 版</h1>
+  <p class="lede">同一份内容、同一条主流程（获客员工交草稿 → 你拍板 → 你自己发出），五种简约方向。用来先挑方向，再往细里做。</p>
+  <p class="note">每版都能点：批准 / 改一句 / 打回 / 复制文案 / 标记已发出，过程条可展开。数据是示例，导航只切高亮，不换页。</p>
+
+  <p class="refined">V4 已深化：<a href="v4-refined/index.html">V4 侧栏优先 · 精修版（消息工作台）→</a></p>
+
+  <p class="refined">办公室改成 <b>three.js 立体视图</b>（可切回平面）：<a href="v4-refined/index.html">V4 办公室 · 立体 →</a></p>
+
+  <p class="refined">设置窗口（独立窗口 · 14 个一级项 · 实时生效 · 没有保存按钮）：<a href="settings/index.html">opc-agent 设置窗口原型 →</a></p>
+
+  <div class="grid">
+    <a class="v" href="v1-seal-desk.html">
+      <div class="no">V1</div>
+      <h2>印章台</h2>
+      <div class="tags">竖排导航 · 零圆角 · 发丝线 · 朱红印章</div>
+      <p>亮色三栏。颜色只留给印章：批准像盖章，盖完才是「已批准 · 未发出」。列表和卡片都用 1px 线分格，不靠阴影。</p>
+      <div class="sw"><i style="background:#F5F5F3"></i><i style="background:#141414"></i><i style="background:#C8372D"></i><i style="background:#2F7D5B"></i></div>
+      <div class="open">打开 V1 →</div>
+    </a>
+    <a class="v" href="v2-night-shift.html">
+      <div class="no">V2</div>
+      <h2>夜班</h2>
+      <div class="tags">顶部页签 · 单栏对话流 · 工具挂载刻度条</div>
+      <p>暗色单栏，会话收成顶部药丸。底部一条刻度尺显示哪些工具已挂载，「发布」是空心刻度——硬隔离一眼可见。</p>
+      <div class="sw"><i style="background:#121417"></i><i style="background:#191C21"></i><i style="background:#D4674F"></i><i style="background:#C89246"></i></div>
+      <div class="open">打开 V2 →</div>
+    </a>
+    <a class="v" href="v3-ledger.html">
+      <div class="no">V3</div>
+      <h2>账页</h2>
+      <div class="tags">表格化 · 宋体标题 · 右对齐数字</div>
+      <p>把拍板当记账：草稿是一条条账目，字数、校验、状态各占一列，数字右对齐。没有气泡，没有卡片框，只有横格线。</p>
+      <div class="sw"><i style="background:#E9ECE8"></i><i style="background:#24503F"></i><i style="background:#A63A2B"></i><i style="background:#1E201D"></i></div>
+      <div class="open">打开 V3 →</div>
+    </a>
+    <a class="v" href="v4-list-first.html">
+      <div class="no">V4</div>
+      <h2>侧栏优先</h2>
+      <div class="tags">列表为主角 · 键盘 A / E / R · 反白选中</div>
+      <p>冷灰、中高密度。会话列表占 340px 并用反白标记当前；按钮带键位，按 A 批准、E 改一句、R 打回，作用于高亮那张卡。</p>
+      <div class="sw"><i style="background:#F3F4F7"></i><i style="background:#1B1D21"></i><i style="background:#D0452F"></i><i style="background:#3B6FE0"></i></div>
+      <div class="open">打开 V4 →</div>
+    </a>
+    <a class="v" href="v5-focus.html">
+      <div class="no">V5</div>
+      <h2>掌上焦点</h2>
+      <div class="tags">一次只看一条 · 大按钮 · 窄屏优先</div>
+      <p>440px 单列，26px 的大数字告诉你有几条要拍。左右翻页，一次处理一张，48px 高的按钮适合手机和开会时单手操作。</p>
+      <div class="sw"><i style="background:#EFEBE3"></i><i style="background:#201D1A"></i><i style="background:#C2402C"></i><i style="background:#2E7B5C"></i></div>
+      <div class="open">打开 V5 →</div>
+    </a>
+  </div>
+
+  <div class="how">
+    <b>五条硬规矩在 5 版里都没动：</b>批准和发出是两个动作，界面上没有「发布」按钮；待拍板时发布工具不挂载；打回必须写理由；改一句保留旧版并回到待拍板；办公室和设置不承载审批。
+  </div>
+</div>
+</body>
+</html>

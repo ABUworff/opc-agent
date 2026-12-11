@@ -1,0 +1,259 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>V1 印章台 · Owner 前端粗稿</title>
+<style>
+:root{
+  --canvas:#F5F5F3; --paper:#FFFFFF; --ink:#1A1A1A; --ink2:#5E5E5B; --ink3:#96958F;
+  --line:#E4E4E0; --line2:#F0F0EC;
+  --seal:#C8372D; --seal-soft:#FBEDEA; --jade:#2F7D5B; --amber:#A8731A;
+  --font:"Microsoft YaHei UI","Microsoft YaHei","PingFang SC",system-ui,sans-serif;
+  --kaiti:"KaiTi","STKaiti","Kaiti SC","楷体",serif;
+  --mono:"Cascadia Mono","Consolas",ui-monospace,monospace;
+}
+*,*::before,*::after{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;font-family:var(--font);font-size:14px;line-height:1.6;color:var(--ink);background:var(--canvas);-webkit-font-smoothing:antialiased}
+button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer;text-align:left}
+button:focus-visible,textarea:focus-visible,input:focus-visible{outline:2px solid var(--seal);outline-offset:2px}
+h1,h2,h3,p{margin:0}
+.app{display:grid;grid-template-columns:72px 264px minmax(0,1fr);height:100vh}
+
+/* 竖排导航：四条入口各占一列，汉字竖排 */
+.rail{background:#141414;color:#8C8C88;display:flex;flex-direction:column;align-items:center;padding:20px 0;gap:4px}
+.brand{writing-mode:vertical-rl;letter-spacing:.3em;font-size:11px;color:#fff;margin-bottom:20px}
+.nav{position:relative;writing-mode:vertical-rl;letter-spacing:.32em;font-size:13px;padding:14px 8px;color:#8C8C88;border-left:2px solid transparent}
+.nav.on{color:#fff;border-left-color:var(--seal)}
+.badge{position:absolute;top:0;right:2px;writing-mode:horizontal-tb;font-family:var(--mono);font-size:11px;line-height:16px;padding:0 4px;background:var(--seal);color:#fff}
+
+.list{background:var(--paper);border-right:1px solid var(--line);overflow:auto}
+.list-h{padding:18px 20px 12px;font-size:12px;letter-spacing:.1em;color:var(--ink3);border-bottom:1px solid var(--line)}
+.row{display:grid;grid-template-columns:1fr auto;gap:2px 8px;width:100%;padding:12px 20px;border-bottom:1px solid var(--line2)}
+.row .t{font-size:14px}
+.row .s{grid-column:1/-1;font-size:12px;color:var(--ink3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row .n{font-family:var(--mono);font-size:11px;color:var(--ink3);align-self:center}
+.row.dept .t{font-weight:600}
+.row.emp{padding-left:36px}
+.row.on{background:var(--canvas);box-shadow:inset 2px 0 0 var(--seal)}
+.row.on .n{color:var(--seal)}
+.row.empty .t,.row.empty .s{color:var(--ink3)}
+
+.main{display:flex;flex-direction:column;min-width:0;min-height:0}
+.head{display:flex;align-items:center;gap:12px;height:56px;padding:0 24px;background:var(--paper);border-bottom:1px solid var(--line)}
+.head h1{font-size:15px;font-weight:600}
+.tag{font-size:11px;color:var(--ink2);border:1px solid var(--line);padding:1px 6px}
+.sub{font-size:12px;color:var(--ink3)}
+.rule{margin-left:auto;font-size:12px;color:var(--ink2)}
+.rule b{color:var(--seal);font-weight:600}
+.stream{flex:1;overflow:auto;padding:24px}
+.col{max-width:760px;margin:0 auto;display:flex;flex-direction:column;gap:16px}
+.msg{display:grid;grid-template-columns:32px 1fr;gap:12px}
+.av{width:32px;height:32px;background:#141414;color:#fff;display:grid;place-items:center;font-size:13px}
+.who{font-size:12px;color:var(--ink3);margin-bottom:4px}
+.proc{display:flex;gap:16px;width:100%;margin-top:10px;padding:8px 12px;border:1px dashed var(--line);font-size:12px;color:var(--ink2)}
+.proc .concl{margin-left:auto;color:var(--jade)}
+.proc-d{margin-top:8px;padding:8px 12px;background:var(--paper);border:1px solid var(--line2);font-family:var(--mono);font-size:11.5px;color:var(--ink2);line-height:1.8}
+.card{background:var(--paper);border:1px solid var(--line)}
+.card-h{display:flex;align-items:center;gap:10px;padding:10px 16px;border-bottom:1px solid var(--line2);font-size:12px;color:var(--ink3)}
+.card-h .no{font-family:var(--mono)}
+.stamp{font-family:var(--kaiti);font-size:15px;letter-spacing:.08em;color:var(--seal);border:2px solid var(--seal);padding:1px 8px;transform:rotate(-6deg);white-space:nowrap}
+.stamp.gray{color:var(--ink3);border-color:var(--ink3)}
+.stamp.green{color:var(--jade);border-color:var(--jade)}
+.stamp.pop{animation:pop .34s ease-out}
+@keyframes pop{from{transform:rotate(-6deg) scale(1.8);opacity:0}to{transform:rotate(-6deg) scale(1);opacity:1}}
+.card-b{padding:16px}
+.card-b h3{font-size:15px;font-weight:600;margin-bottom:8px}
+.body{color:var(--ink2)}
+.meta{display:flex;gap:16px;margin-top:12px;font-family:var(--mono);font-size:12px;color:var(--ink3)}
+.reason{margin-top:10px;padding:8px 12px;background:var(--seal-soft);color:#8E2C1C;font-size:13px}
+.note{display:none;padding:0 16px 12px;font-size:12px;color:var(--ink2)}
+.card[data-state="approved"] .note{display:block}
+.form{display:none;padding:0 16px 16px}
+.form.on{display:block}
+.form label{display:block;font-size:12px;color:var(--ink3);margin-bottom:6px}
+.form textarea{width:100%;min-height:76px;padding:8px;border:1px solid var(--line);font:inherit;resize:vertical}
+.err{min-height:20px;margin:4px 0;font-size:12px;color:var(--seal)}
+.card-f{display:flex;align-items:center;gap:12px;padding:10px 16px;border-top:1px solid var(--line2)}
+.check{font-size:12px;color:var(--jade)}
+.check.bad{color:var(--amber)}
+.acts{margin-left:auto;display:flex;gap:8px;align-items:center}
+.btn{height:28px;padding:0 12px;border:1px solid var(--line);background:var(--paper);font-size:13px;white-space:nowrap}
+.btn:hover{border-color:var(--ink3)}
+.btn.primary{border-color:var(--seal);color:var(--seal)}
+.btn.primary:hover{background:var(--seal);color:#fff}
+.ro{font-size:12px;color:var(--ink3)}
+.none{padding:16px;border:1px dashed var(--line);font-size:13px;color:var(--ink3);text-align:center}
+.bar{display:flex;gap:16px;align-items:center;padding:10px 24px;background:var(--paper);border-top:1px solid var(--line);font-size:12px;color:var(--ink2)}
+.bar .off{color:var(--amber)}
+.input{display:flex;gap:8px;padding:12px 24px 16px;background:var(--paper);border-top:1px solid var(--line2)}
+.input input{flex:1;min-width:0;height:36px;padding:0 12px;border:1px solid var(--line);font:inherit}
+.toast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);background:#141414;color:#fff;font-size:13px;padding:8px 16px;opacity:0;pointer-events:none;transition:opacity .2s}
+.toast.on{opacity:1}
+@media (max-width:900px){
+  .app{grid-template-columns:1fr;height:auto}
+  .rail{flex-direction:row;justify-content:space-around;padding:8px}
+  .brand,.list{display:none}
+  .nav{writing-mode:horizontal-tb;letter-spacing:0}
+  .stream{padding:16px}
+  .rule{display:none}
+  .head{height:auto;flex-wrap:wrap;padding:10px 16px;gap:6px 10px}
+  .card-f{flex-wrap:wrap}
+  .acts{flex-wrap:wrap}
+}
+</style>
+</head>
+<body>
+<div class="app">
+  <nav class="rail" aria-label="主导航">
+    <div class="brand">OWNER</div>
+    <button class="nav on" data-nav>消息<span class="badge" data-count>3</span></button>
+    <button class="nav" data-nav>办公室</button>
+    <button class="nav" data-nav>看板</button>
+    <button class="nav" data-nav>设置</button>
+  </nav>
+
+  <aside class="list">
+    <div class="list-h">会话 · 部门树</div>
+    <button class="row dept"><span class="t">总办</span><span class="n">群</span><span class="s">秘书：今天的活派完了</span></button>
+    <button class="row emp"><span class="t">秘书</span><span class="n"></span><span class="s">预算还剩 62%，够用两天</span></button>
+    <button class="row dept"><span class="t">营销部</span><span class="n">群</span><span class="s">获客员工：3 条草稿待拍板</span></button>
+    <button class="row emp on"><span class="t">获客员工</span><span class="n" data-count>3</span><span class="s">3 条内容草稿待你拍板</span></button>
+    <button class="row dept empty"><span class="t">开发部</span><span class="n">空</span><span class="s">未派驻 · 起步版不启用</span></button>
+    <button class="row dept empty"><span class="t">质检部</span><span class="n">空</span><span class="s">未派驻 · 起步版不启用</span></button>
+    <button class="row"><span class="t">系统通知</span><span class="n"></span><span class="s">预算闸门已到 62%</span></button>
+  </aside>
+
+  <main class="main">
+    <header class="head">
+      <h1>获客员工</h1><span class="tag">私聊</span><span class="sub">营销部 · 在岗</span>
+      <span class="rule">批准不等于发出，<b>发出这一步永远由你点</b></span>
+    </header>
+
+    <div class="stream">
+      <div class="col">
+        <div class="msg">
+          <div class="av">获</div>
+          <div>
+            <div class="who">获客员工 · 09:12</div>
+            <p>今天的三条内容草稿写完了，都过了硬规则和经验校验，等你拍板。</p>
+            <button class="proc" data-proc><span>过程 · 6 次工具调用 · 2 个子会话</span><span class="concl">结论：3 条草稿全部过校验</span></button>
+            <div class="proc-d" hidden>write_artifact 草稿 01 · 386 字 · 通过<br>write_artifact 草稿 02 · 512 字 · 标题超长<br>write_artifact 草稿 03 · 220 字 · 通过<br>子会话：经验文档比对 · 样例比对</div>
+          </div>
+        </div>
+
+        <article class="card" data-card data-state="pending" data-v="1">
+          <div class="card-h"><span class="no">内容草稿 01 · <span class="ver">v1</span></span><span class="stamp gray">待拍板</span></div>
+          <div class="card-b">
+            <h3>先算账，再谈增长</h3>
+            <p class="body">中小老板最怕的不是没客户，是不知道钱花在哪。这条先给一张三栏表：获客成本、成交周期、复购率，看完就知道该砍哪一栏。</p>
+            <div class="meta"><span>渠道 小红书</span><span>386 字</span></div>
+            <p class="reason" hidden></p>
+          </div>
+          <p class="note">已批准 · 未发出。发出这一步由你点：复制文案 → 打开平台。</p>
+          <div class="form"><label>改一句 / 打回理由</label><textarea></textarea><div class="err"></div><button class="btn primary" data-act="submit">保存</button> <button class="btn" data-act="cancel">取消</button></div>
+          <div class="card-f"><span class="check">校验 4/4 通过</span><div class="acts"></div></div>
+        </article>
+
+        <article class="card" data-card data-state="pending" data-v="1">
+          <div class="card-h"><span class="no">内容草稿 02 · <span class="ver">v1</span></span><span class="stamp gray">待拍板</span></div>
+          <div class="card-b">
+            <h3>招一个人不如养一个流程</h3>
+            <p class="body">把每天重复的三件事写成流程，让新来的人第二天就能照着做。附一份可直接抄的流程表。</p>
+            <div class="meta"><span>渠道 公众号</span><span>512 字</span></div>
+            <p class="reason" hidden></p>
+          </div>
+          <p class="note">已批准 · 未发出。发出这一步由你点：复制文案 → 打开平台。</p>
+          <div class="form"><label>改一句 / 打回理由</label><textarea></textarea><div class="err"></div><button class="btn primary" data-act="submit">保存</button> <button class="btn" data-act="cancel">取消</button></div>
+          <div class="card-f"><span class="check bad">校验 3/4 · 标题超过 20 字</span><div class="acts"></div></div>
+        </article>
+
+        <article class="card" data-card data-state="pending" data-v="1">
+          <div class="card-h"><span class="no">内容草稿 03 · <span class="ver">v1</span></span><span class="stamp gray">待拍板</span></div>
+          <div class="card-b">
+            <h3>客户问价格，先别报数</h3>
+            <p class="body">先问三句：他现在的流程、每月的量、最想解决什么。三句问完，价格自己就出来了。</p>
+            <div class="meta"><span>渠道 抖音</span><span>220 字</span></div>
+            <p class="reason" hidden></p>
+          </div>
+          <p class="note">已批准 · 未发出。发出这一步由你点：复制文案 → 打开平台。</p>
+          <div class="form"><label>改一句 / 打回理由</label><textarea></textarea><div class="err"></div><button class="btn primary" data-act="submit">保存</button> <button class="btn" data-act="cancel">取消</button></div>
+          <div class="card-f"><span class="check">校验 4/4 通过</span><div class="acts"></div></div>
+        </article>
+
+        <div class="none" data-empty hidden>今天没有要你拍板的事 · 下次作业 09:00</div>
+      </div>
+    </div>
+
+    <div class="bar">
+      <span>当前状态 · 待拍板</span>
+      <span>已挂载 write_artifact / read / grep</span>
+      <span class="off">未挂载 发布（硬隔离）</span>
+    </div>
+    <div class="input">
+      <input placeholder="提一句要求">
+      <button class="btn primary">发送</button>
+    </div>
+  </main>
+</div>
+<div class="toast"></div>
+<script>
+var STAMP={pending:['待拍板','gray'],approved:['已批准 · 未发出',''],rejected:['已打回','gray'],sent:['已发出','green']};
+var ACTS={
+  pending:'<button class="btn primary" data-act="approve">批准</button><button class="btn" data-act="edit">改一句</button><button class="btn" data-act="reject">打回</button>',
+  approved:'<button class="btn" data-act="copy">复制文案</button><button class="btn" data-act="open">打开平台</button><button class="btn" data-act="sent">标记已发出</button>',
+  rejected:'<button class="btn" data-act="redraft">重新起草</button>',
+  sent:'<span class="ro">已发出 · 只读</span>'
+};
+function toast(t){var el=document.querySelector('.toast');el.textContent=t;el.classList.add('on');clearTimeout(el._t);el._t=setTimeout(function(){el.classList.remove('on')},1800);}
+function count(){
+  var n=document.querySelectorAll('[data-card][data-state="pending"]').length;
+  document.querySelectorAll('[data-count]').forEach(function(el){el.textContent=n;el.hidden=n===0;});
+  var e=document.querySelector('[data-empty]'); if(e) e.hidden=n>0;
+}
+function setState(card,state,pop){
+  card.dataset.state=state;
+  var s=card.querySelector('.stamp');
+  s.textContent=STAMP[state][0];
+  s.className='stamp '+STAMP[state][1]+(pop?' pop':'');
+  card.querySelector('.acts').innerHTML=ACTS[state];
+  count();
+}
+function act(card,a){
+  if(!card) return;
+  var f=card.querySelector('.form'),ta=f.querySelector('textarea'),err=f.querySelector('.err'),sub=f.querySelector('[data-act="submit"]');
+  if(a==='approve'){setState(card,'approved',true);toast('已批准 · 未发出');}
+  else if(a==='edit'){f.dataset.mode='edit';sub.textContent='保存这一句';ta.value=card.querySelector('.body').textContent.trim();err.textContent='';f.classList.add('on');ta.focus();}
+  else if(a==='reject'){f.dataset.mode='reject';sub.textContent='确认打回';ta.value='';err.textContent='';f.classList.add('on');ta.focus();}
+  else if(a==='cancel'){f.classList.remove('on');}
+  else if(a==='submit'){
+    var v=ta.value.trim();
+    if(!v){err.textContent=f.dataset.mode==='reject'?'打回必须写理由':'写一句再保存';return;}
+    if(f.dataset.mode==='edit'){
+      card.querySelector('.body').textContent=v;
+      var n=+card.dataset.v+1; card.dataset.v=n; card.querySelector('.ver').textContent='v'+n;
+      f.classList.remove('on'); setState(card,'pending'); toast('已改成 v'+n+' · 重新过校验后待拍板');
+    }else{
+      var r=card.querySelector('.reason'); r.textContent='打回理由：'+v; r.hidden=false;
+      f.classList.remove('on'); setState(card,'rejected',true); toast('已打回 · 员工下次作业带上这条理由');
+    }
+  }
+  else if(a==='copy'){toast('文案已复制（演示）');}
+  else if(a==='open'){toast('已打开平台（演示）');}
+  else if(a==='sent'){setState(card,'sent',true);toast('已标记发出');}
+  else if(a==='redraft'){card.querySelector('.reason').hidden=true;setState(card,'pending');toast('已交给员工重新起草');}
+}
+document.addEventListener('click',function(e){
+  var b=e.target.closest('[data-act]');
+  if(b){act(b.closest('[data-card]'),b.dataset.act);return;}
+  var p=e.target.closest('[data-proc]');
+  if(p){var d=p.nextElementSibling;d.hidden=!d.hidden;return;}
+  var nv=e.target.closest('[data-nav]');
+  if(nv){document.querySelectorAll('[data-nav]').forEach(function(x){x.classList.toggle('on',x===nv)});}
+});
+document.querySelectorAll('[data-card]').forEach(function(c){c.querySelector('.acts').innerHTML=ACTS[c.dataset.state];});
+count();
+</script>
+</body>
+</html>

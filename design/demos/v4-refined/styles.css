@@ -893,3 +893,28 @@ button.setrow:hover{background:var(--panel-2)}
 .deck-dot.on{height:18px;opacity:1;background:var(--ink)}
 .deck-dot:hover{opacity:.9}
 .deck-n{font-size:11px;color:var(--ink-4);white-space:nowrap}
+
+/* ── 办公室 · 立体视图（three.js） ──
+   平面底图和 3D 场景共用同一套工位坐标，切视图时工位不挪位 */
+.o3d-bar{position:absolute;right:var(--pad-x);top:var(--sp-4);z-index:3;display:flex;gap:var(--sp-2)}
+.vswitch{display:flex;padding:2px;border-radius:var(--r-pill);background:var(--panel);border:1px solid var(--line);box-shadow:var(--sh-1)}
+.vswitch button{padding:3px 12px;border-radius:var(--r-pill);font-size:12px;line-height:1.6;color:var(--ink-2);transition:background-color .15s,color .15s}
+.vswitch button:hover{color:var(--ink)}
+.vswitch button.on{background:var(--active-bg);color:var(--active-ink)}
+.o3d-hint{font-size:11.5px;color:var(--ink-3);align-self:center}
+.o3d{position:absolute;left:var(--pad-x);right:var(--pad-x);top:52px;bottom:var(--pad-x);border-radius:var(--r-m);overflow:hidden;background:#0B0D11;box-shadow:var(--floor-shadow);cursor:grab}
+.o3d:active{cursor:grabbing}
+.o3d-canvas{display:block;width:100%;height:100%}
+.o3d-tip{position:absolute;z-index:5;max-width:260px;padding:var(--sp-2) var(--sp-3);border-radius:var(--r-s);background:rgba(10,12,16,.92);border:1px solid rgba(255,255,255,.14);color:var(--desk-ink);font-size:12px;line-height:1.5;pointer-events:none;box-shadow:var(--sh-2)}
+.o3d-tip b{display:block;font-size:12.5px;font-weight:var(--w-strong)}
+.o3d-tip span{color:var(--desk-ink-2)}
+.o3d-tip p{margin:4px 0 0;color:var(--desk-ink-3)}
+.o3d-legend{position:absolute;left:var(--sp-3);bottom:var(--sp-3);z-index:4;display:flex;gap:var(--sp-4);align-items:center;padding:5px 12px;border-radius:var(--r-pill);background:rgba(10,12,16,.72);border:1px solid rgba(255,255,255,.1);font-size:11.5px;color:var(--desk-ink-2);pointer-events:none}
+.o3d-legend i.dot{width:8px;height:8px;border-radius:50%;display:inline-block;margin-right:6px;vertical-align:middle}
+.o3d-legend .dot.on{background:#4BA584;box-shadow:0 0 8px rgba(75,165,132,.9)}
+.o3d-legend .dot.off{background:#5A6270}
+.o3d-legend .dot.pend{background:#C8402B}
+.o3d-legend .hint{color:var(--desk-ink-4)}
+@media (max-width:900px){
+  .o3d-legend .hint{display:none}
+}
