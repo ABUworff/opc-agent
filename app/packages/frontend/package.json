@@ -2,6 +2,7 @@
   "name": "@opc-agent/frontend",
   "version": "0.2.0",
   "private": true,
+  "license": "MIT",
   "author": "opc-agent",
   "description": "OPC 一人公司员工工作台",
   "main": "./.vite/build/main.cjs",
