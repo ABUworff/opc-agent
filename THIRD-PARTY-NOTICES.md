@@ -76,9 +76,9 @@
 | 路径 | 原因 |
 |---|---|
 | `app/assets/brand/svg/variants/**`（14 个 SVG） | 内嵌 Microsoft YaHei Bold / Century / Century Gothic / Franklin Gothic / STKAITI 字形轮廓，随 Windows/Office 授权，**不含再分发权** |
-| `app/assets/brand/tools/outline.json` | `outline_text.py` 从本机 `C:\Windows\Fonts` 的 7 个系统字体导出的字形路径 |
+| `app/assets/brand/tools/outline.json` | 由本机 `C:\Windows\Fonts` 的 7 个系统字体导出的字形路径；导出脚本已从仓库移除 |
 | `app/assets/brand/exports/**`、`app/assets/brand/preview/**` | `tools/*.cjs` 重新生成的构建产物（部分派生自上述轮廓位图） |
-| `app/assets/brand/tools/outline_text.py` 的字体数据 | 脚本本身是本项目自写代码、可公开；但它读取系统字体，公开使用者需自备字体（仓库不含字体数据） |
+| 字体轮廓导出脚本（`outline_text.py`、`build-gothic-variants.cjs`） | 直接读取系统字体、产出不可再分发轮廓，**已从仓库删除**；需要时须自备字体在本地重建 `outline.json`。`tools/finalize-brand.cjs` 检测到该文件缺失时会报错退出，不再自动生成 |
 
 ### 3.3 待定：office-floor.jpg
 

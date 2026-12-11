@@ -4,7 +4,6 @@
          opc-agent-logo.svg、opc-agent-logo-dark.svg、../exports/final/jobs.json */
 const fs = require('node:fs');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
 
 const ROOT = path.join(__dirname, '..');
 const SVG_DIR = path.join(ROOT, 'svg');
@@ -43,15 +42,15 @@ function lockup(markBody, info, dark, accent) {
     + '</svg>';
 }
 
-fs.mkdirSync(FINAL_DIR, { recursive: true });
-
-let info = null;
-if (fs.existsSync(OUTLINE)) {
-  info = JSON.parse(fs.readFileSync(OUTLINE, 'utf8'));
-} else {
-  execFileSync('python', [path.join(__dirname, 'outline_text.py')], { stdio: 'inherit' });
-  info = JSON.parse(fs.readFileSync(OUTLINE, 'utf8'));
+if (!fs.existsSync(OUTLINE)) {
+  console.error('[finalize] 缺少字标轮廓数据 tools/outline.json：'
+    + '该资产由系统字体导出、不可再分发，不随仓库分发，也不再自动生成。\n'
+    + '需要重新生成 logo 时请自备字体轮廓并放到 ' + OUTLINE + ' 后重跑。');
+  process.exit(1);
 }
+const info = JSON.parse(fs.readFileSync(OUTLINE, 'utf8'));
+
+fs.mkdirSync(FINAL_DIR, { recursive: true });
 
 const conceptSvg = fs.readFileSync(path.join(SVG_DIR, CONCEPT + '-mark.svg'), 'utf8');
 const inner = conceptSvg.replace(/^<svg[^>]*>/, '').replace(/<\/svg>\s*$/, '');
