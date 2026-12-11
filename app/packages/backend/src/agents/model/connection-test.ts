@@ -140,11 +140,8 @@ export async function testModelConnection(options: ConnectionTestOptions = {}): 
       errorMessage = `无法连通端点：${errorText(err)}`;
     }
   } finally {
-    // 一次探测不能留下常驻连接池；close 失败不影响结论。
-    const closable = transport as HttpTransport & { close?: () => Promise<void> };
-    if (typeof closable.close === 'function') {
-      try { await closable.close(); } catch { /* ignore */ }
-    }
+    // 传输层是 per-request dispatcher（每次请求结束即 destroy），这里**不需要**任何 close：
+    // 常驻连接池在 §19.4-3 的泄漏修复里已经去掉，多留一个关闭步骤只会掩盖它真的回来了。
   }
 
   const latencyMs = Math.max(0, Math.round(performance.now() - started));

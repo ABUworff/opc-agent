@@ -61,26 +61,25 @@ export type HttpTransport = (options: {
   headers: Record<string, string>;
   body: string;
   timeoutMs: number;
+  /** 取消信号（可选）：超时必须真正打断底层连接，而不只是让上层 promise reject。 */
+  signal?: AbortSignal;
   skipBudgetGuard?: boolean;
   guardPurpose?: 'connection_test';
 }) => Promise<{ status: number; body: string }>;
 
-/** 需要显式释放连接池的发送器（连接测试用：一次探测不能留下常驻 Agent）。 */
-export interface ClosableHttpTransport extends HttpTransport {
-  close(): Promise<void>;
-}
-
-export function createUndiciTransport(): ClosableHttpTransport {
+/**
+ * 骨架是 master 的 per-request dispatcher（§19.4-3 泄漏修复），不是常驻单实例 Agent。
+ *
+ * 因此**没有 `close()`**：每次请求结束（成功/失败/超时/取消四条路径的 finally）都会
+ * `dispatcher.destroy()` 强制释放，本来就不存在需要显式关闭的常驻连接池；
+ * 留一个空实现的 close() 只会误导后来的人以为这里有资源要管。
+ */
+export function createUndiciTransport(): HttpTransport {
   const { Agent, request } = undici as typeof import('undici');
-  // 单实例 Agent：显式配置超时，避免全局默认值随 Node 版本漂移。
-  const agent = new Agent({
-    connect: { timeout: 10_000 },
-    headersTimeout: 120_000,
-    bodyTimeout: 120_000,
-  });
-  const transport: HttpTransport = async ({ url, headers, body, timeoutMs, skipBudgetGuard, guardPurpose }) => {
+  return async ({ url, headers, body, timeoutMs, signal, skipBudgetGuard, guardPurpose }) => {
     // 预算硬阻断：最后一道门放在发出请求之前（内容生产/审核/连接测试共用这条传输）。
-    // 只有 skipBudgetGuard=true 且 purpose 恰好是 connection_test 时才允许放行（并在 guard 里留审计）。
+    // 只有 skipBudgetGuard=true 且 purpose 恰好是 connection_test 时才允许放行（并在 guard 里留审计）；
+    // 先判预算再建 dispatcher：被拒的调用连一个连接池对象都不该创建。
     assertModelBudgetAllows({
       endpointHost: hostOf(url),
       purpose: guardPurpose === 'connection_test' ? 'connection_test' : 'openai-compatible',
@@ -88,20 +87,30 @@ export function createUndiciTransport(): ClosableHttpTransport {
       // 只有走排障口子时才解析请求体里的 max_tokens（给审计留“口子有多窄”的证据）。
       probe: skipBudgetGuard === true ? { maxOutputTokens: probeMaxTokensOf(body), timeoutMs } : undefined,
     });
-    const res = await request(url, {
-      method: 'POST',
-      headers: { ...headers, 'content-length': String(Buffer.byteLength(body)) },
-      body,
-      dispatcher: agent,
-      headersTimeout: timeoutMs,
-      bodyTimeout: timeoutMs,
+    // 每次调用一个独立 dispatcher，结束后无条件回收：复用长生命周期 Agent 又不 close
+    // 时，超时/取消后的 socket 会一直挂着（§19.4-3）。
+    const dispatcher = new Agent({
+      connect: { timeout: 10_000 },
+      headersTimeout: 120_000,
+      bodyTimeout: 120_000,
     });
-    const text = await res.body.text();
-    return { status: res.statusCode, body: text };
+    try {
+      const res = await request(url, {
+        method: 'POST',
+        headers: { ...headers, 'content-length': String(Buffer.byteLength(body)) },
+        body,
+        dispatcher,
+        headersTimeout: timeoutMs,
+        bodyTimeout: timeoutMs,
+        signal,
+      });
+      const text = await res.body.text();
+      return { status: res.statusCode, body: text };
+    } finally {
+      // 成功 / 失败 / 超时 / 取消四条路径都必须释放；destroy 是强制的，close 会等残留请求。
+      await dispatcher.destroy().catch(() => {});
+    }
   };
-  return Object.assign(transport, {
-    close: async () => { await agent.close(); },
-  });
 }
 
 class ModelCallError extends Error {
@@ -199,16 +208,7 @@ export class OpenAiCompatibleModel implements ModelAdapter {
     while (attempt <= this.config.maxRetries) {
       attempt++;
       try {
-        const res = await this.transport({
-          url: this.config.endpoint,
-          headers: {
-            authorization: `Bearer ${this.config.apiKey}`,
-            'content-type': 'application/json',
-            accept: 'application/json',
-          },
-          body,
-          timeoutMs: this.config.timeoutMs,
-        });
+        const res = await this.sendWithTimeout(body);
         lastStatus = res.status;
         if (res.status === 429 || res.status >= 500) {
           lastCode = res.status === 429 ? 'E_MODEL_RATE_LIMITED' : 'E_MODEL_SERVER_ERROR';
@@ -250,6 +250,44 @@ export class OpenAiCompatibleModel implements ModelAdapter {
       }
     }
     throw new ModelCallError(lastCode, '模型调用重试耗尽', lastStatus);
+  }
+
+  /**
+   * 单次 HTTP 传输：timeoutMs 到点先 abort 再失败。
+   * undici 的 headersTimeout 不能当作唯一防线（按请求传入不保证生效）；只 reject 上层
+   * promise 又会让底层请求继续跑到底，慢端点因此一直占 socket。
+   */
+  private async sendWithTimeout(body: string): Promise<{ status: number; body: string }> {
+    const controller = new AbortController();
+    const timeoutMs = this.config.timeoutMs;
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        const error = new ModelCallError('E_MODEL_TIMEOUT', `模型端点超过 ${timeoutMs}ms 未响应`);
+        // abort 先于 reject：底层连接必须先被终止，否则上层失败但请求仍在跑。
+        controller.abort(error);
+        reject(error);
+      }, timeoutMs);
+      timer.unref?.();
+    });
+    try {
+      return await Promise.race([
+        this.transport({
+          url: this.config.endpoint,
+          headers: {
+            authorization: `Bearer ${this.config.apiKey}`,
+            'content-type': 'application/json',
+            accept: 'application/json',
+          },
+          body,
+          timeoutMs,
+          signal: controller.signal,
+        }),
+        timeout,
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 }
 

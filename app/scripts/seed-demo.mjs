@@ -23,6 +23,7 @@
 import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 const require = createRequire(import.meta.url);
 
@@ -132,19 +133,76 @@ const MEMORIES = [
   },
 ];
 
-/** 10 条群聊消息（8–12 条区间内）。身份由入口决定：本机 owner 发言。 */
+/**
+ * 12 条群聊消息（8–12 条区间内）：5 条老板提问、7 条员工回复，
+ * 每位员工至少 2 条，`reply` 指向被回复的那条，形成真实的「员工 ↔ 老板」往返。
+ * 老板消息走 HTTP `/api/platform/messages`；员工消息必须有 Agent 身份，走统一执行器的
+ * `group_send`（HTTP 入口恒为 owner，没有 Agent 身份入口），见 openAgentChannel。
+ */
 const GROUP_MESSAGES = [
-  '今天两条线：暖行保温杯详情页、爪爪冻干口播稿。营销先出方案，秘书按方案派活。',
-  '暖行这条我要通勤场景打头，卖点按简报四条来，不要写「最好」「第一」这类词。',
-  '爪爪的开场钩子先出三个版本，我挑一个再扩写，别一次写满。',
-  '详情页这版先不提价格，等客户确认活动机制再说。',
-  '复核清单我放进记忆了，产出一律按清单自检一遍再交。',
-  '暖行第一版已经进待复核队列，我先看首屏场景，再看参数。',
-  '爪爪口播稿开场控制在 45 字内，超了就砍形容词。',
-  '本周交付目标：两条成品走到 approved，第三条留在 doing 跟进。',
-  '插件「小红书发布助手」的安装审批我留到明天一起处理，今天不动。',
-  '今天产出都在各自 session 里，路径别手抄，控制台查就够。',
+  {
+    from: 'owner',
+    body: '今天两条线：暖行保温杯详情页、爪爪冻干口播稿。策划先按客户简报拆卖点，设计同步准备首屏。',
+  },
+  {
+    from: '内容策划岗',
+    reply: 0,
+    body: '收到。暖行按简报四条卖点走：12 小时保温、一键开盖单手喝、480ml 进通勤包、杯盖可拆洗；首屏先场景后参数。',
+  },
+  {
+    from: 'owner',
+    reply: 1,
+    body: '暖行这条别写「最好」「第一」这类词，价格先不提。',
+  },
+  {
+    from: '内容策划岗',
+    reply: 2,
+    body: '明白，绝对化用语全部避开，价格留占位。第一版已经进待复核队列，等你看首屏。',
+  },
+  {
+    from: '视觉设计岗',
+    reply: 3,
+    body: '详情页我出两版首屏：一版通勤场景横图、一版单手开盖特写；参数区放第二屏，文案定稿就套。',
+  },
+  {
+    from: 'owner',
+    reply: 4,
+    body: '先做通勤场景那版，别一次铺太多。爪爪的开场钩子先出三个我挑。',
+  },
+  {
+    from: '内容策划岗',
+    reply: 5,
+    body: '三个开场钩子已出，都在 45 字内；第二个最口语，等你点一个我再扩写三条卖点。',
+  },
+  {
+    from: '客户对接岗',
+    reply: 6,
+    body: '客户那边活动机制今天下班前给，详情页价格部分我先按「待定」占位，不写具体数字。',
+  },
+  {
+    from: 'owner',
+    reply: 7,
+    body: '行。爪爪第三条卖点「无诱食剂」要和包装一致，别自造参数。',
+  },
+  {
+    from: '视觉设计岗',
+    reply: 8,
+    body: '包装核对过了：配料表只有鸡胸肉，没有诱食剂，这条卖点可以照写。',
+  },
+  {
+    from: '客户对接岗',
+    reply: 8,
+    body: '周报模板我按「进度 / 复核 / 风险」三段整理好了，明天开始按这个报；活动机制客户还没回，明天上午追一次。',
+  },
+  {
+    from: 'owner',
+    reply: 10,
+    body: '这周就按这个节奏：两条成品走到 approved，第三条留在 doing 跟进。',
+  },
 ];
+
+/** 员工发言需要的工具授权（owner 经 PUT /api/platform/agents/grants 真实授予）。 */
+const AGENT_GRANT_TOOLS = ['group_send', 'group_read'];
 
 /** 1 条待审批：插件安装（真实 approval 行，状态 pending）。 */
 const PLUGIN = {
@@ -218,6 +276,7 @@ function createClient(baseUrl, tenantId) {
     scoped: (pathname, params = {}) => request('GET', `${pathname}${withTenant(params)}`),
     platform: (resource, params = {}) => request('GET', `/api/platform/${resource}${withTenant(params)}`),
     platformPost: (resource, body = {}) => request('POST', `/api/platform/${resource}${withTenant()}`, body),
+    platformPut: (resource, body = {}) => request('PUT', `/api/platform/${resource}${withTenant()}`, body),
     /** 统一执行器入口（owner 本机白名单）；owner-console 会被后端解析成真实 session。 */
     invoke: (tool, input, sessionId = 'owner-console') => request('POST', '/api/tools/invoke', {
       tool, input, session_id: sessionId, tenant_id: tenantId,
@@ -324,23 +383,107 @@ async function readManifest(api, groupId) {
   return manifest && typeof manifest === 'object' ? manifest : null;
 }
 
-async function ensureGroupMessages({ api, groupId }) {
+/**
+ * 员工身份发言的唯一真实路径：统一执行器 `group_send` + Agent 身份。
+ *
+ * HTTP 入口（`/api/tools/invoke`、`/api/platform/messages`）的身份恒为本机 owner，
+ * 没有任何 Agent 身份入口；因此这里按仓库既有做法（`scripts/smoke-org-chat.mjs`）
+ * 在后端 dataRoot 上加载同一套工具层与 invoke，用 `actor={type:'agent'}` 走完整策略链：
+ * 需要真实 tool_grants 授权、真实群成员资格、真实审计与平台事件，落库的是同一张 messages 表。
+ *
+ * 代价：只能同机（要读后端 dataRoot），且必须 `node --import tsx` 运行（要加载后端 TS 模块）。
+ */
+async function openAgentChannel({ dataRoot, tenantId }) {
+  const appRoot = path.resolve(import.meta.dirname, '..');
+  const toUrl = (relative) => pathToFileURL(path.join(appRoot, relative)).href;
+  try {
+    const dbmod = await import(toUrl('packages/backend/src/data/db.ts'));
+    dbmod.initDb(dataRoot);
+    const registry = await import(toUrl('packages/backend/src/tools/registry.ts'));
+    await registry.loadTools(path.join(appRoot, 'packages/backend/src/tools'));
+    const { invokeByName } = await import(toUrl('packages/backend/src/tools/invoke.ts'));
+    return {
+      async send({ agentId, sessionId, groupId, body, replyTo, meta }) {
+        const result = await invokeByName('group_send', {
+          group_id: groupId,
+          body,
+          meta,
+          ...(replyTo ? { reply_to: replyTo } : {}),
+        }, {
+          sessionId,
+          tenantId,
+          tenantDir: path.join(dataRoot, 'tenants', tenantId),
+          actor: { type: 'agent', id: agentId, agent_id: agentId, session_id: sessionId },
+          agentId,
+          trustedInternal: false,
+          maxRetries: 0,
+        });
+        if (!result.ok) throw new Error(`${result.error.code}: ${result.error.message}（group_send as ${agentId}）`);
+        return result.output;
+      },
+      close() { dbmod.closeDb(); },
+    };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    throw new Error('E_SEED_AGENT_CHANNEL_UNAVAILABLE: 员工身份发言要加载后端工具层，'
+      + '请在 app 目录用 `node --import tsx scripts/seed-demo.mjs …` 运行，且后端 dataRoot 在本机：' + message);
+  }
+}
+
+/** 员工发言的工具授权：owner 经真实接口授予（会写 audit_log 与 platform_events，授权页也看得见）。 */
+async function ensureAgentGrants({ api, members }) {
+  const granted = [];
+  for (const member of members) {
+    const current = await api.platform('tool_grants', { agent_id: member.agent_id, limit: '200' });
+    const names = new Set(current.items.filter((g) => Number(g.allowed)).map((g) => g.tool_name));
+    const missing = AGENT_GRANT_TOOLS.filter((name) => !names.has(name));
+    if (missing.length) {
+      await api.platformPut('agents/grants', {
+        agent_id: member.agent_id,
+        grants: [...names, ...missing].map((tool_name) => ({ tool_name })),
+      });
+    }
+    granted.push({ agent_id: member.agent_id, name: member.name, tools: AGENT_GRANT_TOOLS });
+  }
+  return granted;
+}
+
+/**
+ * 群聊：老板走 HTTP、员工走 Agent 身份的 group_send，reply 串成往返。
+ * 幂等靠 `meta.demo_seed_index`：已存在的条目跳过，同时把它的 message_id 留给后续 reply_to。
+ */
+async function ensureGroupMessages({ api, agentChannel, members, groupId, ownerSessionId }) {
   const existing = await api.platform('messages', { group_id: groupId, limit: '200' });
-  const seen = new Set(
-    existing.items
-      .map((m) => (m.meta && typeof m.meta === 'object' ? m.meta.demo_seed_index : null))
-      .filter((v) => Number.isInteger(v)),
-  );
+  const idByIndex = new Map();
+  for (const message of existing.items) {
+    const index = message.meta && typeof message.meta === 'object' ? message.meta.demo_seed_index : null;
+    if (Number.isInteger(index)) idByIndex.set(index, message.id);
+  }
+  const agentByName = new Map(members.map((m) => [m.name, m.agent_id]));
   let sent = 0;
-  for (const [index, body] of GROUP_MESSAGES.entries()) {
-    if (seen.has(index)) continue;
-    await api.platformPost('messages', {
-      kind: 'group',
-      input: { group_id: groupId, body, meta: { demo_seed_index: index } },
-    });
+  const bySender = {};
+  for (const [index, spec] of GROUP_MESSAGES.entries()) {
+    bySender[spec.from] = (bySender[spec.from] ?? 0) + 1;
+    if (idByIndex.has(index)) continue;
+    const replyTo = spec.reply === undefined ? null : idByIndex.get(spec.reply) ?? null;
+    if (spec.from === 'owner') {
+      const created = await api.platformPost('messages', {
+        kind: 'group',
+        input: { group_id: groupId, body: spec.body, meta: { demo_seed_index: index }, ...(replyTo ? { reply_to: replyTo } : {}) },
+      });
+      idByIndex.set(index, created.output.message_id);
+    } else {
+      const agentId = agentByName.get(spec.from);
+      if (!agentId) throw new Error(`E_SEED_GROUP_MESSAGE_NO_AGENT: 群成员里没有「${spec.from}」`);
+      const output = await agentChannel.send({
+        agentId, sessionId: ownerSessionId, groupId, body: spec.body, replyTo,
+        meta: { demo_seed_index: index },
+      });
+      idByIndex.set(index, output.message_id);
+    }
     sent++;
   }
-  return sent;
+  return { sent, by_sender: bySender };
 }
 
 /* ------------------------------ 造数据：目标与任务 ----------------------------- */
@@ -633,11 +776,38 @@ async function runChecks({ api, state, midSnapshot, afterSnapshot }) {
     return mine.map((t) => ({ title: t.title, status: t.status, goal_id: t.goal_id }));
   });
 
-  await checks.check('群聊：8–12 条消息', async () => {
+  await checks.check('群聊：8–12 条消息，员工与老板都有发言', async () => {
     const messages = await api.platform('messages', { group_id: state.group_id, limit: '200' });
     const count = messages.items.length;
     assert(count >= 8 && count <= 12, `群聊消息应在 8–12 条，实际 ${count}`);
-    return { group_id: state.group_id, count, from_owner: messages.items.filter((m) => !m.from_agent_id).length };
+    const owner = messages.items.filter((m) => !m.from_agent_id).length;
+    const agent = count - owner;
+    assert(owner >= 1, '群聊里没有老板发言');
+    assert(agent >= 1, '群聊里没有员工发言（员工发言必须有 from_agent_id）');
+    return { group_id: state.group_id, count, from_owner: owner, from_agent: agent };
+  });
+
+  await checks.check('群聊：3 名员工各自 ≥2 条，且都有回复老板的消息', async () => {
+    const messages = await api.platform('messages', { group_id: state.group_id, limit: '200' });
+    const agentIds = new Map(state.members.map((m) => [m.agent_id, m.name]));
+    const authorOf = new Map(messages.items.map((m) => [m.id, m.from_agent_id ?? null]));
+    const perAgent = new Map();
+    const replies = new Map();
+    for (const message of messages.items) {
+      if (!message.from_agent_id) continue;
+      const name = agentIds.get(message.from_agent_id) ?? message.from_agent_id;
+      perAgent.set(name, (perAgent.get(name) ?? 0) + 1);
+      // 「回复老板」要真的是回复老板：reply_to 指向的消息必须没有 from_agent_id。
+      if (message.reply_to && authorOf.get(message.reply_to) === null) {
+        replies.set(name, (replies.get(name) ?? 0) + 1);
+      }
+    }
+    for (const member of state.members) {
+      const count = perAgent.get(member.name) ?? 0;
+      assert(count >= 2, `员工「${member.name}」只在群里发了 ${count} 条（至少 2 条）`);
+      assert((replies.get(member.name) ?? 0) >= 1, `员工「${member.name}」没有一条回复老板的消息`);
+    }
+    return { per_agent: [...perAgent], replies_to_owner: [...replies] };
   });
 
   await checks.check('记忆：至少 4 条客户/经验类记忆', async () => {
@@ -651,6 +821,22 @@ async function runChecks({ api, state, midSnapshot, afterSnapshot }) {
     const approvals = await api.platform('approvals', { status: 'pending', limit: '200' });
     assert(approvals.items.length >= 1, '没有待审批记录');
     return approvals.items.map((a) => ({ id: a.id, action: a.action, summary: a.summary }));
+  });
+
+  await checks.check('摘要：dataRoot/seed-demo.json 可复现清单可读', async () => {
+    const file = path.join(state.dataRoot, 'seed-demo.json');
+    assert(fs.existsSync(file), `没有写出 ${file}`);
+    const payload = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert(payload.schema === 'opc-demo-seed-v1', `schema 不对：${payload.schema}`);
+    assert(payload.tenant_id === api.tenantId, `tenant_id 不对：${payload.tenant_id}`);
+    assert(payload.chains.length === 2, `chains 数量不对：${payload.chains.length}`);
+    for (const chain of payload.chains) {
+      assert(chain.session_id, '摘要里缺 session_id');
+      assert(chain.plan_path, '摘要里缺 plan_path');
+      assert(chain.artifact_files.length > 0, '摘要里缺产物路径');
+      assert(chain.reviews.length > 0 && chain.reviews[0].review_path, '摘要里缺复核路径');
+    }
+    return { file, counts: payload.counts };
   });
 
   await checks.check('幂等：同一租户再跑一遍不新增会话/任务/消息/记忆/插件', async () => {
@@ -729,10 +915,15 @@ async function main() {
     }
     resetInfo = resetTenant({ dataRoot: health.data_root, tenantId: args.tenant });
     removeTenantFiles({ dataRoot: health.data_root, tenantId: args.tenant, sessionIds: resetInfo.sessionIds });
+    // 摘要文件在 dataRoot 根上（不在租户目录里）：只在这个租户被清时一并删除。
+    fs.rmSync(path.join(health.data_root, 'seed-demo.json'), { force: true });
     console.log(`[seed] --reset 已清理 ${args.tenant}：${resetInfo.rows.reduce((n, r) => n + r.changes, 0)} 行 / ${resetInfo.sessionIds.length} 个 session`);
   }
 
   const owner = await ownerConsole(api);
+  // 员工身份发言要加载后端工具层（HTTP 没有 Agent 身份入口），见 openAgentChannel。
+  const agentChannel = await openAgentChannel({ dataRoot: health.data_root, tenantId: args.tenant });
+  closeAgentChannel = () => agentChannel.close();
 
   // 一次完整的“先查后建”：
   // 有清单就只补缺，没有就新建；两条业务链一旦灌过就只回读，不再重跑。
@@ -778,8 +969,11 @@ async function main() {
       rules: { description: GROUP_DESCRIPTION, [MANIFEST_KEY]: manifest },
     });
 
-    // 4. 群聊 10 条（按 meta.demo_seed_index 去重，补缺不重复）
-    const messagesSent = await ensureGroupMessages({ api, groupId: org.group.id });
+    // 4. 员工发言授权 + 群聊 12 条（老板走 HTTP、员工走 Agent 身份 group_send）
+    const grants = await ensureAgentGrants({ api, members: org.members });
+    const messages = await ensureGroupMessages({
+      api, agentChannel, members: org.members, groupId: org.group.id, ownerSessionId: owner.session_id,
+    });
 
     // 5. 记忆 4 条（同 key 同值不重写，不制造无意义的版本号）
     const memories = await ensureMemories({ api, sessionId: owner.session_id });
@@ -787,7 +981,7 @@ async function main() {
     // 6. 待审批：插件安装（approval 行由 plugin_install 真实登记）
     const plugin = await ensurePendingApproval(api);
 
-    return { chains, org, goalId, tasks, messagesSent, memories, plugin, prevManifest };
+    return { chains, org, goalId, tasks, grants, messages, memories, plugin, prevManifest };
   }
 
   const pass = await seedPass();
@@ -799,15 +993,14 @@ async function main() {
   const state = {
     chains: pass.chains,
     group_id: pass.org.group.id,
+    members: pass.org.members,
     resetInfo,
     tasks: pass.tasks,
-    messages_sent: pass.messagesSent,
+    messages_sent: pass.messages.sent,
     memories: pass.memories,
     plugin: pass.plugin,
+    dataRoot: health.data_root,
   };
-
-  const checks = await runChecks({ api, state, midSnapshot, afterSnapshot });
-  const failed = checks.filter((c) => !c.ok);
 
   const models = [...new Set(state.chains.flatMap((c) => c.audit.map((a) => a.model)).filter(Boolean))];
   const notes = [];
@@ -815,13 +1008,14 @@ async function main() {
     notes.push('后端当前是 fake-model：产物由确定性模板生成（见 sessions[].artifact_files[].preview），不是真实文案。'
       + '要拿到可直接对外发布的详情页文案，用 OPC_MODEL_* 配真模型后加 --reset 重灌一次。');
   }
-  notes.push('群聊发言身份只来自本机 owner 入口（from_user_id=owner，前端渲染为「老板」）；'
-    + '员工侧的真实产出在 sessions[].agent_messages 与 /api/agent-messages。');
+  notes.push('群聊里 5 条是老板（HTTP 入口，from_user_id=owner），7 条是员工（Agent 身份 group_send，'
+    + '需真实 tool_grants 授权）：HTTP 没有任何 Agent 身份入口，员工发言走统一执行器并在本进程内完成，'
+    + '落的是同一张 messages 表、同一批 audit_log 与 platform_events。');
   notes.push('departments 表目前没有 HTTP 写入路径（create_department 不在 /api/tools/invoke 白名单里），'
     + '本脚本用 kind=department 的群组「内容交付部」承载部门语义，群成员即 3 名员工。');
 
   const summary = {
-    ok: failed.length === 0,
+    ok: false,
     mode: args.reset ? 'reset+seed' : pass.prevManifest ? 'reused' : 'created',
     base_url: args.baseUrl,
     tenant_id: args.tenant,
@@ -847,7 +1041,12 @@ async function main() {
       group_name: GROUP_NAME,
       members: pass.org.members,
     },
-    messages: { group_id: pass.org.group.id, sent_this_run: pass.messagesSent },
+    messages: {
+      group_id: pass.org.group.id,
+      sent_this_run: pass.messages.sent,
+      by_sender: pass.messages.by_sender,
+    },
+    grants: pass.grants,
     goal: { goal_id: pass.goalId, ...GOAL },
     models,
     tasks: pass.tasks.map((t) => ({ task_id: t.task_id, key: t.key, title: t.title, status: t.status })),
@@ -856,20 +1055,96 @@ async function main() {
       kind: 'plugin.install', plugin_id: pass.plugin.plugin_id, approval_id: pass.plugin.approval_id,
       install_status: pass.plugin.install_status,
     }],
-    checks,
+    checks: [],
     notes,
   };
+
+  // 可复现摘要先落盘（自检会读它），再跑自检把结论并进同一份 JSON。
+  const reproducible = await writeReproducibleSummary({ dataRoot: health.data_root, api, state, summary });
+
+  const checks = await runChecks({ api, state, midSnapshot, afterSnapshot });
+  const failed = checks.filter((c) => !c.ok);
+  summary.ok = failed.length === 0;
+  summary.checks = checks;
+  summary.seed_demo_json = reproducible;
+
   console.log(JSON.stringify(summary, null, 2));
   console.log(`\n${printChecklist({ api, state })}\n`);
 
-  if (failed.length) {
-    console.error(`[seed] FAIL：${failed.length} 条自检未通过`);
-    process.exit(1);
+  if (reproducible.path) console.log(`可复现摘要：${reproducible.path}`);
+  if (!failed.length) {
+    console.log(`[seed] OK：${checks.length} 条自检全部通过（tenant=${args.tenant}，mode=${summary.mode}）`);
   }
-  console.log(`[seed] OK：${checks.length} 条自检全部通过（tenant=${args.tenant}，mode=${summary.mode}）`);
+  return failed;
 }
 
-main().catch((err) => {
-  console.error('[seed] 失败:', err instanceof Error ? err.message : String(err));
-  process.exit(1);
-});
+/** dataRoot/seed-demo.json：一次灌入的完整“怎么复现”清单（session/产物路径 + 各项计数）。 */
+async function writeReproducibleSummary({ dataRoot, api, state, summary }) {
+  const counts = {
+    sessions: (await api.scoped('/api/sessions')).sessions.length,
+    tasks: (await api.platform('tasks', { limit: '200' })).total,
+    goals: (await api.platform('goals', { limit: '200' })).total,
+    agents: (await api.platform('agents', { limit: '200' })).total,
+    groups: (await api.platform('groups', { limit: '200' })).total,
+    messages: (await api.platform('messages', { group_id: state.group_id, limit: '200' })).total,
+    memories: (await api.scoped('/api/memory', { session_id: state.chains[0].session_id })).memories.length,
+    pending_approvals: (await api.platform('approvals', { status: 'pending', limit: '200' })).total,
+    plugins: (await api.platform('plugins', { limit: '200' })).total,
+  };
+  const payload = {
+    schema: 'opc-demo-seed-v1',
+    generated_at: new Date().toISOString(),
+    seed_mode: summary.mode,
+    base_url: summary.base_url,
+    tenant_id: summary.tenant_id,
+    data_root: summary.data_root,
+    models: summary.models,
+    owner_console_session: summary.owner_console_session,
+    counts,
+    chains: summary.sessions.map((c) => ({
+      chain: c.chain,
+      session_id: c.session_id,
+      client: c.client,
+      channel: c.channel,
+      status: c.status,
+      plan_path: c.plan_path,
+      artifact_files: c.artifact_files.map((f) => ({ path: f.path, bytes: f.bytes, missing: f.missing })),
+      reviews: c.reviews.map((r) => ({
+        item_key: r.item_key, status: r.status, artifact_path: r.artifact_path, review_path: r.review_path,
+      })),
+    })),
+    group: { group_id: summary.org.group_id, name: summary.org.group_name, members: summary.org.members },
+    messages: summary.messages,
+    goal: summary.goal,
+    tasks: summary.tasks,
+    memories: summary.memories,
+    approvals: summary.approvals,
+    grants: summary.grants,
+    queries: printChecklist({ api, state }).split('\n').filter((line) => line.startsWith('GET ')),
+    notes: summary.notes,
+  };
+  const file = path.join(dataRoot, 'seed-demo.json');
+  try {
+    fs.writeFileSync(file, JSON.stringify(payload, null, 2) + '\n', 'utf8');
+    return { path: file, counts };
+  } catch (err) {
+    // 远端后端 / 只读 dataRoot：不阻塞灌入，但要说清没写成。
+    return { path: null, counts, warning: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+let closeAgentChannel = null;
+
+main()
+  .then((failed) => {
+    if (closeAgentChannel) closeAgentChannel();
+    if (failed.length) {
+      console.error(`[seed] FAIL：${failed.length} 条自检未通过`);
+      process.exit(1);
+    }
+  })
+  .catch((err) => {
+    if (closeAgentChannel) closeAgentChannel();
+    console.error('[seed] 失败:', err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  });

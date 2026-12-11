@@ -26,6 +26,12 @@
  * 真端点遇到 role:'tool' 的 tool_call_id 不属于本轮 assistant 声明的 tool_calls、
  * 或 assistant 声明的 tool_calls 未被完整回填时会 400。桩同样校验并记入 `scenario.violations`，
  * 这样“协议不合规”不会伪装成模型行为失败。
+ *
+ * 传输层观测（§19.4-3 模型 abort / socket 泄漏）：
+ *   - 每个 `record` 带 `received_at / response_sent / client_aborted / aborted_after_ms`：
+ *     客户端在应答写出前关掉连接即记 `client_aborted=true`，用来证明超时真的中止了底层请求；
+ *   - `stub.openConnections()` 返回当前未关闭的客户端连接数，`stub.totalConnections()` 返回累计连接数，
+ *     用来证明请求结束后 dispatcher 确实被 close（连接数回到 0，不残留 socket）。
  */
 import http from 'node:http';
 
@@ -35,6 +41,9 @@ export function startStubServer({ port = 0, apiKey = 'test-key' } = {}) {
   const requests = [];
   /** name → 脚本场景状态 */
   const scenarios = new Map();
+  /** 连接计数：用于证明客户端 dispatcher 在请求结束后确实关闭（不残留 socket）。 */
+  let openConnections = 0;
+  let totalConnections = 0;
 
   /** 注册（或重置）一个可编排脚本场景。 */
   function script(name, steps, options = {}) {
@@ -353,7 +362,20 @@ export function startStubServer({ port = 0, apiKey = 'test-key' } = {}) {
         // 密钥只能出现在 Authorization 头：任何请求体里出现都算泄漏。
         // 过短的密钥（测试用 'k' 之类）无法与普通文本区分，跳过该启发式避免误判。
         api_key_in_body: apiKey.length >= 8 && raw.includes(apiKey),
+        // 断连观测：客户端在应答写出之前关掉连接 = 底层请求真的被中止（不是上层假装超时）。
+        received_at: Date.now(),
+        response_sent: false,
+        response_status: null,
+        client_aborted: false,
+        aborted_after_ms: null,
+        delivered_after_abort: false,
       };
+      res.on('close', () => {
+        if (!record.response_sent && !record.client_aborted) {
+          record.client_aborted = true;
+          record.aborted_after_ms = Date.now() - record.received_at;
+        }
+      });
       requests.push(record);
 
       // 模式取 /chat/completions 前一段（兼容 /v1/chat/completions 与 /reject/chat/completions）。
@@ -362,7 +384,11 @@ export function startStubServer({ port = 0, apiKey = 'test-key' } = {}) {
         && segments.at(-2) === 'chat' && segments.at(-1) === 'completions';
       const mode = isChat ? (segments.length >= 3 ? segments.at(-3) : 'ok') : (segments[0] ?? 'ok');
       const send = (status, payload) => {
+        // 客户端已经断连（超时 abort / 取消）：不要再假装写成功，记录为“中止后未投递”。
+        if (record.client_aborted) { record.delivered_after_abort = true; return; }
         const text = typeof payload === 'string' ? payload : JSON.stringify(payload);
+        record.response_sent = true;
+        record.response_status = status;
         res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(text) });
         res.end(text);
       };
@@ -396,6 +422,11 @@ export function startStubServer({ port = 0, apiKey = 'test-key' } = {}) {
   });
 
   return new Promise((resolve) => {
+    server.on('connection', (socket) => {
+      totalConnections += 1;
+      openConnections += 1;
+      socket.on('close', () => { openConnections -= 1; });
+    });
     server.listen(port, '127.0.0.1', () => {
       const address = server.address();
       resolve({
@@ -406,6 +437,9 @@ export function startStubServer({ port = 0, apiKey = 'test-key' } = {}) {
         scenario: scenarioOf,
         requestsFor,
         endpoint,
+        /** 当前仍未关闭的客户端连接数：请求结束（含 abort）后必须回到 0，否则就是 socket 泄漏。 */
+        openConnections: () => openConnections,
+        totalConnections: () => totalConnections,
         close: () => new Promise((r) => {
           let settled = false;
           const finish = () => { if (!settled) { settled = true; r(); } };

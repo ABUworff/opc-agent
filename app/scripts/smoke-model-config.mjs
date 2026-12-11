@@ -767,7 +767,12 @@ try {
 
     // 静态防线：Agent 运行那条 transport 里根本没有跳过字段；放行条件必须同时看 purpose。
     const agentModelSrc = fs.readFileSync(path.join(appRoot, 'packages/backend/src/runtime/agent-model.ts'), 'utf8');
-    assert.equal(agentModelSrc.includes('skipBudgetGuard'), false, 'Agent 运行路径不得携带预算跳过开关');
+    // 去注释后再判：注释里提这个词是为了解释“为什么这里没有”，真正的防线是类型与调用点里不准出现。
+    const stripComments = (src) => src
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/(^|[^:])\/\/.*$/gm, '$1');
+    assert.equal(stripComments(agentModelSrc).includes('skipBudgetGuard'), false,
+      'Agent 运行路径（类型与调用点）不得携带预算跳过开关');
     const guardSrc = fs.readFileSync(path.join(appRoot, 'packages/backend/src/agents/model/budget-guard.ts'), 'utf8');
     assert.match(guardSrc, /skipBudgetGuard === true && context\.purpose === 'connection_test'/, '放行必须同时满足 skip 与 purpose 两个条件');
     ok('阻断期探测放行：1 次 ≤16 tokens 的固定文本 + 审计/事件；内容生产仍被拒');
