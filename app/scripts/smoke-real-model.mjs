@@ -18,9 +18,16 @@
  *  6) 预算上限：桩持续请求工具 → 预算耗尽后 run 终态明确（E_BUDGET_EXHAUSTED），用量与 budget_usage 一致。
  *  7) 未授权工具：模型请求未 grant 的工具 → 回填 E_TOOL_NOT_GRANTED，run 继续并按契约结束，无副作用。
  *  8) 全程协议/密钥纪律：桩按严格 OpenAI 协议校验每条入站消息（违规即 400），密钥只出现在 Authorization。
+ *  9) 超时真正 abort（§19.4-3）：端点慢回包 → 上层 E_MODEL_TIMEOUT 的同时底层连接被中止，
+ *     桩观测到 client_aborted、不再投递应答，连接数归零；只 reject 不 abort 的旧实现会在此失败。
+ * 10) 长跑不泄漏：连续 40 次真实请求（远超连接池默认规模）后，每次结束连接数归零、TCP 句柄回到基线；
+ *     共用 Agent 且不 close 的旧实现会在此失败。
  *
  * 禁止 skip/xfail：任一断言失败即非零退出。
  * 运行：cd app && node --import tsx scripts/smoke-real-model.mjs
+ *
+ * 反空转：5c / 5d 两组断言都用“旧实现（只 reject 不 abort、共用 Agent 不 close）”复核过——
+ * 退回旧实现时这两组会失败，恢复修复后通过。
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -56,6 +63,35 @@ function group(title) {
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const sqlite = () => dbmod.getDb().sqlite;
 const at = () => new Date().toISOString();
+
+/** 轮询等待条件成立；超时抛错（detail 可为字符串或惰性求值函数）。 */
+async function waitUntil(predicate, timeoutMs, detail) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await sleep(20);
+  }
+  const text = typeof detail === 'function' ? detail() : detail;
+  throw new Error(`等待条件超时（${timeoutMs}ms）：${text}`);
+}
+
+/** 轮询到数值稳定（连续两次相同）或超时，返回最后一次取值。 */
+async function waitForStable(read, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  let last = read();
+  while (Date.now() < deadline) {
+    await sleep(50);
+    const next = read();
+    if (next === last) return next;
+    last = next;
+  }
+  return last;
+}
+
+/** 进程内仍存活的 TCP socket 句柄数：用于证明连续调用后没有句柄泄漏。 */
+function tcpSocketCount() {
+  return process.getActiveResourcesInfo().filter((name) => name === 'TCPSocketWrap').length;
+}
 
 try {
   /* ------------------------------ 真实依赖装配 ------------------------------ */
@@ -461,6 +497,62 @@ try {
     assertRequests(scenario, 1);
     assertFailureState(row);
     ok(`端点 900ms 才回包、超时配 120ms → ${elapsed}ms 即 failed E_MODEL_TIMEOUT，无工具执行`);
+  }
+
+  /* ====================================================================== *
+   * 5c. 超时真正 abort 底层连接（§19.4-3：超时只 reject 不够）
+   * ====================================================================== */
+  group('5c. 超时真正 abort：超时后底层请求被中止，桩观测到连接断掉');
+  {
+    const scenario = 'timeout_abort_probe';
+    // 端点 1200ms 才回包，模型超时配 120ms：必须在这之前中止底层请求。
+    stub.script(scenario, [{ content: '迟到的答复', delay_ms: 1200 }]);
+    const startedAt = Date.now();
+    const queued = await start(openAiModel(scenario, { timeoutMs: 120 }), '触发超时并断言底层请求被中止');
+    const row = await waitForRun(queued.run_id, (r) => TERMINAL.includes(r.status));
+    const failedAt = Date.now();
+    assert.equal(row.status, 'failed', `超时必须显式 failed：${JSON.stringify(row).slice(0, 600)}`);
+    assert.match(String(row.error), /^E_MODEL_TIMEOUT:/, `错误码应可读：${row.error}`);
+
+    const reqs = stub.requestsFor(scenario);
+    assert.equal(reqs.length, 1, `超时场景只应发出一次请求，实际 ${reqs.length}`);
+    const rec = reqs[0];
+    await waitUntil(() => rec.client_aborted === true, 3_000,
+      () => `桩没有观测到客户端断连——底层请求仍在跑（client_aborted=${rec.client_aborted}, response_sent=${rec.response_sent}）`);
+    assert.equal(rec.response_sent, false, '超时后不应还能把应答写回客户端');
+    // 上层已因超时失败，底层连接必须几乎同时断掉；只 reject 不 abort 时它会拖到端点自己超时。
+    const abortBudgetMs = (failedAt - startedAt) + 300;
+    assert.ok(rec.aborted_after_ms !== null && rec.aborted_after_ms <= abortBudgetMs,
+      `底层连接必须随上层超时一起终止（预算 ${abortBudgetMs}ms，端点原定 1200ms 才回包），实际 ${rec.aborted_after_ms}ms`);
+    await waitUntil(() => stub.openConnections() === 0, 3_000,
+      () => `超时后仍有 ${stub.openConnections()} 条连接未关闭`);
+    ok(`超时 ${rec.aborted_after_ms}ms 时桩观测到客户端断连（上层超时后 ${abortBudgetMs - 300}ms 内），`
+      + '超时后连接数归零、应答未再投递');
+  }
+
+  /* ====================================================================== *
+   * 5d. 长跑不泄漏：远超连接池规模的连续调用后 connection / 句柄回到基线
+   * ====================================================================== */
+  group('5d. 长跑不泄漏：连续 40 次真实请求后连接与句柄回到基线');
+  {
+    const scenario = 'leak_probe';
+    stub.script(scenario, [{ content: '稳定的答复' }], { repeat: true });
+    const model = openAiModel(scenario, { timeoutMs: 5_000 });
+    const N = 40;
+    const baseline = tcpSocketCount();
+    for (let i = 0; i < N; i++) {
+      const res = await model.complete([{ role: 'user', content: `第 ${i + 1} 次调用` }], []);
+      assert.equal(res.message.content, '稳定的答复', `第 ${i + 1} 次调用应成功`);
+      // 每次请求结束都要求服务端连接回到 0：dispatcher 必须在成功路径也被释放。
+      await waitUntil(() => stub.openConnections() === 0, 2_000,
+        () => `第 ${i + 1} 次调用结束后仍有 ${stub.openConnections()} 条连接未关闭（socket 泄漏）`);
+    }
+    assertRequests(scenario, N);
+    const afterSockets = await waitForStable(() => tcpSocketCount(), 2_000);
+    assert.ok(afterSockets <= baseline + 1,
+      `连续 ${N} 次调用后 TCP 句柄不得增长：baseline=${baseline}, after=${afterSockets}`);
+    ok(`${N} 次连续真实调用（远超连接池默认规模）后：每次结束连接数归零，`
+      + `TCP 句柄 ${baseline} → ${afterSockets}`);
   }
 
   /* ====================================================================== *

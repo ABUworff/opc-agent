@@ -36,17 +36,30 @@ export interface AgentModel {
 
 export type AgentModelTransport = (options: {
   url: string; headers: Record<string, string>; body: string; timeoutMs: number;
+  /**
+   * 取消信号（可选，旧调用方不传即保持原行为）。
+   * 超时/取消时必须靠它真正打断底层连接：只 reject 上层 promise 会让 undici 把请求跑到底。
+   */
+  signal?: AbortSignal;
 }) => Promise<{ status: number; body: string }>;
 
 export function createAgentModelTransport(): AgentModelTransport {
   const { Agent, request } = undici as typeof import('undici');
-  const agent = new Agent({ connect: { timeout: 10_000 }, headersTimeout: 120_000, bodyTimeout: 120_000 });
-  return async ({ url, headers, body, timeoutMs }) => {
-    const res = await request(url, {
-      method: 'POST', headers: { ...headers, 'content-length': String(Buffer.byteLength(body)) },
-      body, dispatcher: agent, headersTimeout: timeoutMs, bodyTimeout: timeoutMs,
-    });
-    return { status: res.statusCode, body: await res.body.text() };
+  return async ({ url, headers, body, timeoutMs, signal }) => {
+    // 每次请求一个独立 dispatcher，并在结束后无条件回收。
+    // 复用同一个长生命周期 Agent 且不 close，会在超时/取消后继续占着 socket 与句柄；
+    // destroy() 会强制关掉本次请求的残留连接（含 keep-alive 空闲连接）。
+    const dispatcher = new Agent({ connect: { timeout: 10_000 }, headersTimeout: 120_000, bodyTimeout: 120_000 });
+    try {
+      const res = await request(url, {
+        method: 'POST', headers: { ...headers, 'content-length': String(Buffer.byteLength(body)) },
+        body, dispatcher, headersTimeout: timeoutMs, bodyTimeout: timeoutMs, signal,
+      });
+      return { status: res.statusCode, body: await res.body.text() };
+    } finally {
+      // 成功 / 失败 / 超时 / 取消四条路径都必须走到这里，不能只覆盖成功路径。
+      await dispatcher.destroy().catch(() => {});
+    }
   };
 }
 
@@ -93,17 +106,24 @@ export class OpenAiAgentModel implements AgentModel {
   /**
    * 传输层统一出口：把“超时”“连接失败”归类成可读错误码。
    * undici 的 headersTimeout/bodyTimeout 是 dispatcher 级配置，按请求传入并不保证生效
-   * （实测配置 150ms 时端点 900ms 才返回仍被当作成功），因此这里显式 race 配置的 timeoutMs：
-   * 超时必须终止等待并按 E_MODEL_TIMEOUT 失败，不能无限期挂着（AC-6 / TR-5.2）。
+   * （实测配置 150ms 时端点 900ms 才返回仍被当作成功），因此这里显式 race 配置的 timeoutMs。
+   * 超时必须真正打断底层请求：先 abort 再 reject——只 reject 上层 promise 的话，
+   * undici 会继续把请求跑到底，慢端点/挂死端点会一直占着 socket（§19.4-3）。
    */
   private async send(body: string): Promise<{ status: number; body: string }> {
     const timeoutMs = this.config.timeoutMs;
+    const controller = new AbortController();
     let timer: NodeJS.Timeout | undefined;
+    let timedOut = false;
+    const onTimeout = (): Error => {
+      timedOut = true;
+      const error = new Error(`E_MODEL_TIMEOUT: 模型端点超过 ${timeoutMs}ms 未响应`);
+      // abort 先于 reject：底层连接必须先被终止，否则上层失败但请求仍在跑。
+      controller.abort(error);
+      return error;
+    };
     const timeout = new Promise<never>((_, reject) => {
-      timer = setTimeout(
-        () => reject(new Error(`E_MODEL_TIMEOUT: 模型端点超过 ${timeoutMs}ms 未响应`)),
-        timeoutMs,
-      );
+      timer = setTimeout(() => reject(onTimeout()), timeoutMs);
       timer.unref?.();
     });
     try {
@@ -114,13 +134,13 @@ export class OpenAiAgentModel implements AgentModel {
             authorization: `Bearer ${this.config.apiKey}`,
             'content-type': 'application/json', accept: 'application/json',
           },
-          body, timeoutMs,
+          body, timeoutMs, signal: controller.signal,
         }),
         timeout,
       ]);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      if (message.startsWith('E_MODEL_TIMEOUT')) throw err;
+      if (timedOut || message.startsWith('E_MODEL_TIMEOUT')) throw err;
       throw new Error(`E_MODEL_TRANSPORT_FAILED: 模型端点不可用（${message.slice(0, 200)}）`);
     } finally {
       if (timer) clearTimeout(timer);
