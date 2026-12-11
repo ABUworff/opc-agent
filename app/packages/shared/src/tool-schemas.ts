@@ -130,7 +130,7 @@ export const PwshProjectScript = Type.Object(
     path: Type.String({
       minLength: 1,
       maxLength: 512,
-      description: '项目脚本相对路径（相对数据根 dataRoot，禁止绝对路径/盘符/.. 逃逸），扩展名限 .mjs/.cjs/.js/.ps1',
+      description: '项目脚本相对路径（相对数据根 dataRoot，禁止绝对路径/盘符/.. 逃逸），扩展名限 .mjs/.cjs/.js/.ps1（其中 .ps1 通道尚未在真机 pwsh 验收，仅有 node 通道 smoke）',
     }),
     runner: Type.Optional(Type.Union([Type.Literal('node'), Type.Literal('pwsh')], {
       description: '期望命令形态的 runner；缺省按扩展名推导，显式声明时不得与扩展名冲突',

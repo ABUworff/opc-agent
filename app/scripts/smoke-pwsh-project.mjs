@@ -10,6 +10,10 @@
  * - 批准后的审批只能执行一次，重放 E_APPROVAL_INVALID
  * - 审批不能兑换任意命令执行：批准过的 `node -e` 依旧 E_COMMAND_ARGS_NOT_ALLOWED
  *
+ * 验收范围：**只有 node 通道**（`.mjs` 脚本经 `node <script> <args>`）。
+ * `.ps1`（`pwsh -NoProfile -NonInteractive -File`）**未在真机 pwsh 验收**（本机 PowerShell
+ * 执行策略受限），本脚本不覆盖，任何报告里都不得写成“已支持 .ps1”。
+ *
  * 运行：node --import tsx scripts/smoke-pwsh-project.mjs（app 目录）
  */
 import assert from 'node:assert/strict';

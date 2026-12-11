@@ -352,8 +352,20 @@ function readClaim(row: HeartbeatRow): HeartbeatClaim | null {
   };
 }
 
+/**
+ * claim 过期判定的时钟语义（重要，别当 bug 看）：
+ *
+ * - 调度判定（tick / 启动恢复）一律比较**调用方传入的 tick 时间 now**（可注入），
+ *   不是独立墙钟。所以这里的“过期”是「**tick 视角的过期**」：
+ *   只有某次 tick/恢复以 now >= claim_expires_at 运行时，claim 才算过期可回收。
+ *   这样做是为了确定性——注入固定 now 就能复现过期/未过期边界，不依赖真实等待 10 分钟。
+ * - 例外：下面 mapRow 的 `running` 展示位用真实 `Date.now()`，
+ *   只用于“界面/接口上该心跳此刻是否在跑”的观感，不参与任何调度决策。
+ * - 因此“claim 已过期但还没被回收”是正常中间态：下一次 tick 视角越界才会清理。
+ */
 function mapRow(row: HeartbeatRow): HeartbeatRecord {
   const claim = readClaim(row);
+  // 展示用：真实墙钟，不参与调度（调度判定见 tickHeartbeats/recoverHeartbeats 的 tick 视角 now）。
   const running = Boolean(claim && Date.parse(claim.expires_at) > Date.now());
   return {
     id: row.id,
@@ -995,6 +1007,8 @@ export async function tickHeartbeats(
 
     const existingClaim = readClaim(row);
     if (existingClaim) {
+      // tick 视角的过期判定：比较的是本次 tick 的 now（可注入），不是独立墙钟。
+      // now < expires_at → 仍算持有中（busy）；只有 now 越过 expires_at 才可回收。
       if (Date.parse(existingClaim.expires_at) > now) {
         noteBusyClaim(row, existingClaim, holder, now);
         results.push({
@@ -1202,6 +1216,8 @@ export async function recoverHeartbeats(
   let advancedNext = 0;
   for (const row of rows) {
     const claim = readClaim(row);
+    // 同样是 tick 视角的过期：用本次恢复传入的 now（可注入），不是独立墙钟。
+    // “claim 已过期但还没被回收”属于正常中间态，下一次 tick/恢复视角越界时才清理。
     if (!claim || Date.parse(claim.expires_at) > now) continue;
     const cycleInPast = Date.parse(row.next_run_at) <= now;
     const recovery = reclaimExpiredClaim(row, claim, now, claimant, { dropCycle: true });

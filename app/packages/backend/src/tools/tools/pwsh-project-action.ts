@@ -48,7 +48,12 @@ const MAX_ARG = 300;
 const MAX_ARGS = 32;
 const MAX_ALLOWLIST = 32;
 
-/** 扩展名 → runner：只有脚本类扩展名可进规范化动作，且必须与声明的 runner 一致。 */
+/**
+ * 扩展名 → runner：只有脚本类扩展名可进规范化动作，且必须与声明的 runner 一致。
+ * 验收范围：`.mjs/.cjs/.js`（node 通道）由 smoke-pwsh-project 覆盖；
+ * `.ps1`（`pwsh -NoProfile -NonInteractive -File`）**未在真机 pwsh 验收**，只能算声明面可用，
+ * 不要对外表述为“已支持 .ps1”。
+ */
 const RUNNERS: Record<string, ProjectRunner> = {
   '.mjs': 'node',
   '.cjs': 'node',
