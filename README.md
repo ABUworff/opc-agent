@@ -35,7 +35,8 @@ npm ci
 # 2) 类型检查：shared / backend / frontend 三端 tsc --noEmit
 npm run typecheck
 
-# 3) 工具层验收：17 套真实后端 smoke，串行执行，任一失败即非零退出
+# 3) 工具层验收：真实后端 smoke 串行执行，任一失败即非零退出
+#    套件清单见 app/scripts/smoke-tool-layer-suites.mjs（不要在文档里写死套数）
 npm run smoke:tool-layer
 
 # 4) 启动：先起后端（默认 127.0.0.1:4317），健康检查通过后构建静态前端并打开 Electron 主窗
@@ -86,6 +87,7 @@ npm run dev
 
 - **设置页大部分控件还没接后端。** 真正接通的是：**主题、界面缩放、打开数据目录、后端健康检查**。模型服务商、API Key、预算、调用量这些仍是原型数据，界面上会标注「未接后端」——不要按截图判断功能进度。
 - **没有代码签名。** 自己打包出来的安装包双击会触发 SmartScreen「未知发布者」。请校验 sha256 后再安装，见 [`SECURITY.md`](SECURITY.md)。
+- **发布产物不可逐字节复现。** 同一份源码每次重建 sha256 都会变（pkg SEA 打包特性）：release 附带的 sha256 只用于校验下载完整性，**不代表可重现构建**；你重建出来的哈希和我们的不一致属于正常现象，不是被篡改。发布纪律是「构建一次 → 验证 → 打包 → 不再重建」，详见 [`SECURITY.md`](SECURITY.md#发布产物不可逐字节复现)。
 - **没在干净无 Node 的机器上验证过。** 目前只在开发机上验过源码模式与打包形态；`app/release/installers/` 里是历史旧包（早于当前后端），不要拿来当发布物。
 - **发布闭环没走完**：Squirrel 的安装/升级/卸载、干净虚拟机验收、签名仍在待办里（见 [`HANDOFF.md`](HANDOFF.md) §19）。
 - **首屏截图还没拍**：截图需要带脱敏演示数据的 demo 租户。灌数据脚本已经有了（`npm run seed:demo`，见 [`app/docs/demo-seed.md`](app/docs/demo-seed.md)），README 里的界面图还等实拍。
