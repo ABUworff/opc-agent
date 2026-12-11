@@ -16,6 +16,20 @@
 
 它解决的是一条完整的活：**来客消息 → 营销方案 → 秘书派活 → 产出候选 → 四层校验 → 人工复核 → 批准或打回**。其中「批准 ≠ 发布」是硬约束：批准只表示这次产出可以进下一步，发布动作仍是独立的一步，需要单独确认。
 
+## 界面
+
+下面四张是 v0.3.0 的真实截图，用的是演示租户（`npm run seed:demo` 灌出来的数据），不是设计稿。
+
+| 公司群聊：老板提问，员工当场给结论 | 审批：关键动作进队列等你拍板 |
+|---|---|
+| ![公司运行台 · 沟通](docs/images/company-chat.png) | ![审批中心](docs/images/approvals.png) |
+
+| 任务：待办 / 进行中 / 阻塞 / 完成 | 四层校验：降级了会写明原因 |
+|---|---|
+| ![任务看板](docs/images/tasks.png) | ![四层校验结论](docs/images/audit-panel.png) |
+
+第四张是主窗右上「真实工作区」面板的裁切取景（不是整窗截图）：硬规则 pass、经验规则 degraded、历史样例 degraded、模型结论 pass——**降级原因逐条写得出**，产物卡片上的按钮写的是「批准（仅标记）」，这就是「批准 ≠ 发布」。
+
 > [!IMPORTANT]
 > **现状：v0.3.0 预览版，还不是能直接装给非技术用户的产品。** 具体缺口见下面「它现在还不做什么」，请先读完再动手。
 
@@ -85,13 +99,14 @@ npm run dev
 
 ## 它现在还不做什么（先说清楚）
 
-- **设置页大部分控件还没接后端。** 真正接通的是：**主题、界面缩放、打开数据目录、后端健康检查**。模型服务商、API Key、预算、调用量这些仍是原型数据，界面上会标注「未接后端」——不要按截图判断功能进度。
+- **设置页部分控件已接后端，其余仍是原型。** 已接真实后端：**主题、界面缩放、打开数据目录、后端健康检查、模型服务商配置**（真实状态、保存、测试连接、清除密钥、预算上限与已用量；密钥用 Windows DPAPI 加密存 `keys/model-key.bin`，不写 `model-config.json`、不进 trace）。仍未接后端的：技能与插件、记忆系统、代理与更新等——界面上会标注「未接后端」与「示例数据」，**不要按截图判断功能进度**。
 - **没有代码签名。** 自己打包出来的安装包双击会触发 SmartScreen「未知发布者」。请校验 sha256 后再安装，见 [`SECURITY.md`](SECURITY.md)。
 - **发布产物不可逐字节复现。** 同一份源码每次重建 sha256 都会变（pkg SEA 打包特性）：release 附带的 sha256 只用于校验下载完整性，**不代表可重现构建**；你重建出来的哈希和我们的不一致属于正常现象，不是被篡改。发布纪律是「构建一次 → 验证 → 打包 → 不再重建」，详见 [`SECURITY.md`](SECURITY.md#发布产物不可逐字节复现)。
-- **没在干净无 Node 的机器上验证过。** 目前只在开发机上验过源码模式与打包形态；`app/release/installers/` 里是历史旧包（早于当前后端），不要拿来当发布物。
+- **没在干净无 Node 的机器上验证过。** 目前只在开发机上验过源码模式与打包形态；`app/release/installers/` 里是本地打包产物，随版本更新，请以 Release 页为准。
 - **发布闭环没走完**：Squirrel 的安装/升级/卸载、干净虚拟机验收、签名仍在待办里（见 [`HANDOFF.md`](HANDOFF.md) §19）。
-- **首屏截图还没拍**：截图需要带脱敏演示数据的 demo 租户。灌数据脚本已经有了（`npm run seed:demo`，见 [`app/docs/demo-seed.md`](app/docs/demo-seed.md)），README 里的界面图还等实拍。
+- **主窗消息页还没接真实会话列表。** 这一版真实数据只在主窗右上「真实工作区」面板里可见；消息页主体在无数据时是空态。已列为下一版优先项。
 - **CU 真桌面后端默认关闭**：不开 `native` feature 时 CU 走的是内存假桌面。
+- **`.ps1` 项目脚本通道未验收**：本机只有 Windows PowerShell 5.1（默认 Restricted）且没有 PowerShell 7，真实执行未验证；当前只覆盖 node 通道。详见 [`HANDOFF.md`](HANDOFF.md) §19.4-7。
 
 ## 文档
 
@@ -129,7 +144,7 @@ npm run dev
 - **Extensibility**: skills and plugins, controlled network access, independent agent sessions.
 - **Local-first**: everything persists in a single SQLite database with tenant isolation by both `tenant_id` and directory layout.
 
-**Status: v0.3.0 preview, not production-ready.** Most settings widgets are still prototype data (only theme, zoom, opening the data directory and the health check are wired). Builds are not code-signed — verify the sha256 before installing. Not yet validated on a clean machine without Node. Requires Node.js ≥ 22.19 (or use `.nvmrc`, 22.23.5). Windows 10/11 is the primary target.
+**Status: v0.3.0 preview, not production-ready.** Theme, zoom, data directory, health check and model provider configuration (status, save, connection test, key clearing, budget limits) are wired to the backend; the remaining settings widgets are still prototype data and are labelled as such. Builds are not code-signed — verify the sha256 before installing. Builds are not byte-for-byte reproducible (pkg SEA), so hashes only prove that the tested artifact is the shipped one. Not yet validated on a clean machine without Node. Requires Node.js ≥ 22.19 (or use `.nvmrc`, 22.23.5). Windows 10/11 is the primary target.
 
 Quick start: `cd app && npm ci && npm run typecheck && npm run smoke:tool-layer && npm run dev`. License: MIT.
 
