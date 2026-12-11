@@ -1,0 +1,306 @@
+/**
+ * Task 2 pwsh 项目脚本审批通道 smoke（禁止 skip/xfail）。
+ *
+ * 真实临时 dataRoot + 真实 SQLite + 真实 registry/Ajv/invoke + 真实 node 子进程：
+ * - 没有规范化动作声明的调用仍按现状拒绝（白名单通道原状）
+ * - 声明了规范化动作但没审批 → E_PWSH_APPROVAL_REQUIRED，脚本零副作用
+ * - 批准后只执行这一份 argv（参数顺序、脚本路径都与声明一致）
+ * - 篡改一律拒绝：参数换序 / 追加参数 / 换脚本路径 / command 通道夹带 raw 参数
+ * - 参数不在白名单、裸 * 白名单、绝对路径、.. 逃逸、非脚本扩展名、脚本不存在都显式失败
+ * - 批准后的审批只能执行一次，重放 E_APPROVAL_INVALID
+ * - 审批不能兑换任意命令执行：批准过的 `node -e` 依旧 E_COMMAND_ARGS_NOT_ALLOWED
+ *
+ * 运行：node --import tsx scripts/smoke-pwsh-project.mjs（app 目录）
+ */
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const appRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const moduleUrl = (relative) => pathToFileURL(path.join(appRoot, relative)).href;
+const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'opc-pwsh-project-smoke-'));
+const tenantA = `pwsh-project-${Date.now()}`;
+const agentA = `agent_pwsh_${Date.now()}`;
+const sessionA = `pwsh-session-${Date.now()}`;
+const runA = `pwsh-run-${Date.now()}`;
+const owner = { type: 'owner', id: 'owner-smoke' };
+const actorA = { type: 'agent', id: agentA, agent_id: agentA, session_id: sessionA };
+
+let passed = 0;
+function ok(label) {
+  passed++;
+  console.log(`  ✓ ${label}`);
+}
+function expectInvokeError(result, code, label) {
+  assert.equal(result.ok, false, `${label}：invoke 应失败，实际 ${JSON.stringify(result).slice(0, 400)}`);
+  assert.equal(result.error.code, code, `${label}：${JSON.stringify(result.error)}`);
+  ok(label);
+  return result;
+}
+function approvalIdOf(result) {
+  return result.ok ? null : result.error.message.match(/(approval_[A-Za-z0-9_-]+)/)?.[1] ?? null;
+}
+
+const db = await import(moduleUrl('packages/backend/src/data/db.ts'));
+const tenant = await import(moduleUrl('packages/backend/src/data/tenant.ts'));
+const registry = await import(moduleUrl('packages/backend/src/tools/registry.ts'));
+const invokeModule = await import(moduleUrl('packages/backend/src/tools/invoke.ts'));
+const service = await import(moduleUrl('packages/backend/src/approvals/approval-service.ts'));
+const pwshAction = await import(moduleUrl('packages/backend/src/tools/tools/pwsh-project-action.ts'));
+
+db.initDb(dataRoot);
+tenant.ensureTenant(dataRoot, tenantA);
+const now = new Date().toISOString();
+db.getDb().sqlite.prepare(`
+  INSERT INTO agents (id, tenant_id, name, name_key, role, status, autonomy, memory_scope,
+                      created_by, created_at, updated_at)
+  VALUES (?, ?, ?, ?, 'tester', 'active', 'low', 'agent', 'smoke', ?, ?)
+`).run(agentA, tenantA, '项目脚本测试', 'pwsh_project', now, now);
+db.getDb().sqlite.prepare(`
+  INSERT INTO tool_grants (tenant_id, agent_id, tool_name, allowed, approval_required,
+                           rate_limit_per_minute, conditions, created_at, updated_at)
+  VALUES (?, ?, 'pwsh', 1, NULL, 1000, '{}', ?, ?)
+`).run(tenantA, agentA, now, now);
+
+await registry.loadTools(path.join(appRoot, 'packages/backend/src/tools'));
+assert.ok(registry.getTool('pwsh'));
+
+// 真实项目脚本：把收到的参数追加到 marker 文件，并回显 argv。
+const marker = path.join(dataRoot, 'probe-marker.txt');
+const scriptPath = path.join(dataRoot, 'scripts', 'probe.mjs');
+fs.mkdirSync(path.dirname(scriptPath), { recursive: true });
+fs.writeFileSync(scriptPath, `
+import fs from 'node:fs';
+const opts = Object.fromEntries(process.argv.slice(2).map((arg) => {
+  const idx = arg.indexOf('=');
+  return [arg.slice(2, idx), arg.slice(idx + 1)];
+}));
+fs.appendFileSync(opts.marker, String(opts.tag) + '\\n');
+console.log(JSON.stringify({ argv: process.argv.slice(2) }));
+`.trimStart(), 'utf8');
+const markerLines = () => (fs.existsSync(marker)
+  ? fs.readFileSync(marker, 'utf8').split('\n').filter(Boolean)
+  : []);
+
+const baseOpts = {
+  sessionId: sessionA,
+  tenantId: tenantA,
+  tenantDir: path.join(dataRoot, 'tenants', tenantA),
+  actor: actorA,
+  agentId: agentA,
+  runId: runA,
+  trustedInternal: false,
+  maxRetries: 0,
+  backoffMs: 0,
+};
+const trustedOpts = {
+  sessionId: sessionA, tenantId: tenantA, tenantDir: path.join(dataRoot, 'tenants', tenantA),
+  trustedInternal: true, maxRetries: 0, backoffMs: 0,
+};
+
+const declaredArgs = [`--marker=${marker}`, '--tag=first'];
+const declaration = {
+  path: 'scripts/probe.mjs',
+  runner: 'node',
+  args: declaredArgs,
+  args_allowlist: ['--marker=*', '--tag=*'],
+};
+const projectInput = (overrides = {}) => ({
+  command: 'node', args: [], project_script: { ...declaration, ...overrides },
+});
+
+// 0. 规范化动作本身：哈希只绑定动作，参数顺序/路径/白名单变化都会变哈希。
+const normalized = pwshAction.normalizeProjectAction(declaration);
+assert.equal(normalized.runner, 'node');
+assert.equal(normalized.script, 'scripts/probe.mjs');
+assert.deepEqual(normalized.args, declaredArgs);
+assert.deepEqual(normalized.command, ['<script>', ...declaredArgs]);
+assert.match(normalized.hash, /^[0-9a-f]{64}$/);
+assert.equal(
+  pwshAction.normalizeProjectAction({ ...declaration, args: [...declaredArgs].reverse() }).hash !== normalized.hash,
+  true, '参数换序必须改变规范化哈希',
+);
+assert.equal(
+  pwshAction.normalizeProjectAction({ ...declaration, path: 'scripts/other.mjs' }).hash !== normalized.hash,
+  true, '换脚本路径必须改变规范化哈希',
+);
+ok('规范化动作：runner/脚本/参数/白名单确定唯一 sha256，换序与换路径都会变哈希');
+
+// 1. 白名单通道原状：版本/帮助形态照旧可跑，任意执行入口照旧拒。
+assert.equal(fs.existsSync(marker), false);
+const versionCall = await invokeModule.invokeByName('pwsh', { command: 'node', args: ['--version'] }, trustedOpts);
+assert.equal(versionCall.ok, true, JSON.stringify(versionCall).slice(0, 300));
+assert.match(versionCall.output.stdout, /^v\d+\./);
+ok('未经规范化动作声明的白名单通道保持原状：node --version 正常返回');
+
+// 2. 声明了规范化动作但没有审批（trusted internal 直连）→ 拒绝且零副作用。
+expectInvokeError(
+  await invokeModule.invokeByName('pwsh', projectInput(), trustedOpts),
+  'E_PWSH_APPROVAL_REQUIRED',
+  '未审批的项目脚本动作被拒绝（trusted internal 也不能绕过审批）',
+);
+assert.equal(fs.existsSync(marker), false, '未审批时脚本不得执行');
+assert.equal(markerLines().length, 0);
+
+// 3. 参数不在声明的白名单内 → E_PWSH_ARG_NOT_ALLOWED（白名单不是装饰）。
+expectInvokeError(
+  await invokeModule.invokeByName('pwsh', projectInput({ args: [`--marker=${marker}`, '--exec=rm'] }), trustedOpts),
+  'E_PWSH_ARG_NOT_ALLOWED',
+  '参数不在 args_allowlist 内被拒绝',
+);
+expectInvokeError(
+  await invokeModule.invokeByName('pwsh', projectInput({ args_allowlist: ['*'] }), trustedOpts),
+  'E_PWSH_ACTION_INVALID',
+  '裸 * 参数白名单被拒绝（参数必须逐项约束）',
+);
+
+// 4. 路径形态：绝对路径 / .. 逃逸 / 非脚本扩展名 一律拒绝。
+expectInvokeError(
+  await invokeModule.invokeByName('pwsh', projectInput({ path: scriptPath }), trustedOpts),
+  'E_PWSH_ACTION_INVALID',
+  '项目脚本不接受绝对路径',
+);
+expectInvokeError(
+  await invokeModule.invokeByName('pwsh', projectInput({ path: '../escape.mjs' }), trustedOpts),
+  'E_PWSH_ACTION_INVALID',
+  '项目脚本不允许 .. 逃逸允许根',
+);
+expectInvokeError(
+  await invokeModule.invokeByName('pwsh', projectInput({ path: 'scripts/notes.txt' }), trustedOpts),
+  'E_PWSH_ACTION_INVALID',
+  '项目脚本扩展名必须在 .mjs/.cjs/.js/.ps1 内',
+);
+expectInvokeError(
+  await invokeModule.invokeByName('pwsh', projectInput({ runner: 'pwsh' }), trustedOpts),
+  'E_PWSH_ACTION_INVALID',
+  'runner 与扩展名冲突被拒绝',
+);
+ok('规范化动作声明非法形态全部显式失败：绝对路径/.. 逃逸/非脚本扩展名/runner 冲突');
+
+// 5. command 通道夹带 raw 参数 → 拒绝（参数只能来自规范化动作）。
+expectInvokeError(
+  await invokeModule.invokeByName('pwsh', {
+    ...projectInput(), args: [...declaredArgs],
+  }, trustedOpts),
+  'E_PWSH_ACTION_INVALID',
+  'command 通道不得为项目脚本追加 raw 参数',
+);
+assert.equal(fs.existsSync(marker), false);
+
+// 6. 正常审批链路：Agent 调 invoke → 挂起审批 → owner 批准 → 只执行一份 argv。
+const deferred = await invokeModule.invokeByName('pwsh', projectInput(), baseOpts);
+expectInvokeError(deferred, 'E_APPROVAL_REQUIRED', '项目脚本动作经真实 invoke 挂起审批且未执行');
+const projectApprovalId = approvalIdOf(deferred);
+assert.ok(projectApprovalId, `E_APPROVAL_REQUIRED 必须带审批 id：${deferred.error?.message}`);
+assert.equal(fs.existsSync(marker), false, '挂起审批阶段脚本不得执行');
+const pending = service.getApproval(tenantA, projectApprovalId);
+assert.equal(pending.status, 'pending');
+assert.equal(pending.action, 'pwsh');
+assert.equal(pending.payload.project_script.path, 'scripts/probe.mjs');
+assert.equal(pending.action_hash, service.approvalActionHash('pwsh', projectInput()));
+assert.equal(pending.action_hash, service.approvalActionHash('pwsh', {
+  project_script: { args_allowlist: ['--marker=*', '--tag=*'], args: declaredArgs, runner: 'node', path: 'scripts/probe.mjs' },
+  args: [], command: 'node',
+}), '对象键顺序不影响审批哈希');
+ok('审批绑定 pwsh 的规范化输入，payload 保留规范化动作声明（尚未执行）');
+
+// 7. owner 批准；批准后篡改一律拒绝：参数换序 / 追加参数 / 换脚本路径（同一审批 id）。
+service.decideApproval(tenantA, projectApprovalId, owner, 'approved', '允许执行项目脚本',
+  pending.action_hash);
+assert.equal(service.getApproval(tenantA, projectApprovalId).status, 'approved');
+const tamperCases = [
+  ['参数换序', projectInput({ args: [...declaredArgs].reverse() })],
+  ['追加参数', projectInput({ args: [...declaredArgs, '--tag=second'] })],
+  ['换脚本路径', projectInput({ path: 'scripts/other.mjs' })],
+];
+for (const [label, tampered] of tamperCases) {
+  expectInvokeError(
+    await invokeModule.invokeByName('pwsh', tampered, { ...baseOpts, approvalId: projectApprovalId }),
+    'E_APPROVAL_ACTION_MISMATCH',
+    `${label}被拒绝（审批绑定的规范化动作不一致）`,
+  );
+}
+assert.equal(fs.existsSync(marker), false, '篡改调用不得执行脚本');
+assert.equal(service.getApproval(tenantA, projectApprovalId).execution_status, 'not_started',
+  '篡改调用不得消耗审批');
+ok('三种篡改（换序/追加/换路径）都会因规范化动作哈希不一致被拒，且零副作用、不消耗审批');
+
+// 8. 批准后只执行一次：argv 与声明完全一致。
+const executed = await invokeModule.invokeByName('pwsh', projectInput(), {
+  ...baseOpts, approvalId: projectApprovalId,
+});
+assert.equal(executed.ok, true, JSON.stringify(executed).slice(0, 400));
+assert.equal(executed.output.exitCode, 0);
+assert.deepEqual(JSON.parse(executed.output.stdout).argv, declaredArgs, '实际 argv 必须与声明的参数顺序完全一致');
+assert.deepEqual(markerLines(), ['first'], '脚本副作用恰好一次，且参数按声明顺序传入');
+assert.equal(service.getApproval(tenantA, projectApprovalId).execution_status, 'completed');
+ok('批准后只执行这一个规范化动作：argv/顺序与声明一致，副作用恰好一次');
+
+// 9. 重放被拒：同一审批再 invoke 一次不得产生第二个副作用。
+expectInvokeError(
+  await invokeModule.invokeByName('pwsh', projectInput(), { ...baseOpts, approvalId: projectApprovalId }),
+  'E_APPROVAL_INVALID',
+  '同一审批重放被拒绝',
+);
+assert.deepEqual(markerLines(), ['first'], '重放不得产生新的副作用');
+ok('重放被拒且不产生第二个副作用');
+
+// 10. 审批到了执行阶段也救不了不在白名单的参数：run 内再校验一次并终结审批。
+const badArgDeferred = await invokeModule.invokeByName('pwsh', projectInput({ args: ['--evil=1'] }), {
+  ...baseOpts, runId: `${runA}-badarg`,
+});
+const badArgId = approvalIdOf(badArgDeferred);
+assert.ok(badArgId, badArgDeferred.error?.message);
+const badArgApproval = service.getApproval(tenantA, badArgId);
+service.decideApproval(tenantA, badArgId, owner, 'approved', '执行非法参数探针', badArgApproval.action_hash);
+expectInvokeError(
+  await invokeModule.invokeByName('pwsh', projectInput({ args: ['--evil=1'] }), {
+    ...baseOpts, runId: `${runA}-badarg`, approvalId: badArgId,
+  }),
+  'E_PWSH_ARG_NOT_ALLOWED',
+  '批准后参数仍不在白名单则执行前拒绝',
+);
+assert.equal(fs.existsSync(marker), true);
+assert.deepEqual(markerLines(), ['first'], '非法参数不得产生副作用');
+assert.equal(service.getApproval(tenantA, badArgId).execution_status, 'failed');
+ok('审批不能放行白名单外参数：执行阶段再次校验并记为 failed');
+
+// 11. 脚本不存在：批准了也只得到 E_PWSH_SCRIPT_NOT_FOUND。
+const missingDeferred = await invokeModule.invokeByName('pwsh', projectInput({ path: 'scripts/missing.mjs' }), {
+  ...baseOpts, runId: `${runA}-missing`,
+});
+const missingId = approvalIdOf(missingDeferred);
+assert.ok(missingId, missingDeferred.error?.message);
+service.decideApproval(tenantA, missingId, owner, 'approved', '缺失脚本探针',
+  service.getApproval(tenantA, missingId).action_hash);
+expectInvokeError(
+  await invokeModule.invokeByName('pwsh', projectInput({ path: 'scripts/missing.mjs' }), {
+    ...baseOpts, runId: `${runA}-missing`, approvalId: missingId,
+  }),
+  'E_PWSH_SCRIPT_NOT_FOUND',
+  '不存在的项目脚本被显式拒绝',
+);
+ok('脚本不存在时显式 E_PWSH_SCRIPT_NOT_FOUND');
+
+// 12. 审批不能兑换任意命令执行：批准过的 node -e 仍被参数级授权拒绝。
+const execDeferred = await invokeModule.invokeByName('pwsh', {
+  command: 'node', args: ['-e', 'process.exit(0)'],
+}, { ...baseOpts, runId: `${runA}-exec` });
+const execApprovalId = approvalIdOf(execDeferred);
+assert.ok(execApprovalId, execDeferred.error?.message);
+service.decideApproval(tenantA, execApprovalId, owner, 'approved', '任意执行探针',
+  service.getApproval(tenantA, execApprovalId).action_hash);
+expectInvokeError(
+  await invokeModule.invokeByName('pwsh', { command: 'node', args: ['-e', 'process.exit(0)'] }, {
+    ...baseOpts, runId: `${runA}-exec`, approvalId: execApprovalId,
+  }),
+  'E_COMMAND_ARGS_NOT_ALLOWED',
+  '批准后的 node -e 仍被参数级授权拒绝（不放开任意命令执行）',
+);
+ok('审批通道没有放开任意命令执行：node -e 即批准也被拒');
+
+console.log(`\n[pwsh-project] ${passed} 项断言场景全部通过；dataRoot=${dataRoot}`);
+db.closeDb();
+try { fs.rmSync(dataRoot, { recursive: true, force: true }); } catch { /* 临时目录清理由 OS 兜底 */ }

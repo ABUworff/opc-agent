@@ -2,13 +2,30 @@
  * pwsh 工具（工具清单 §4.6）——副作用类，retryable=false
  * 安全红线：execa args 数组 + shell:false（永不 shell:true）+ 命令白名单
  *          + 超时 killDescendants + 输出上限。
+ *
+ * 两条通道：
+ * 1. 白名单命令通道（原状）：只允许版本/帮助形态，`node -e` / `pwsh -Command` 等任意执行入口一律拒绝；
+ * 2. 项目脚本通道（Task 2）：调用方声明 project_script（脚本路径 + 参数白名单 + 期望命令形态），
+ *    审批绑定该规范化动作的哈希，批准后只执行这一份 argv；没有声明的调用仍按通道 1 拒绝。
  */
 import { execa } from 'execa';
-import type { ToolDefinition } from '@opc-agent/shared';
+import type { ToolContext, ToolDefinition } from '@opc-agent/shared';
 import { PwshInput, PwshOutput } from '@opc-agent/shared';
+import {
+  assertProjectActionApproved, normalizeProjectAction, projectActionArgv, resolveProjectAction,
+  type ProjectScriptDeclaration,
+} from './pwsh-project-action.js';
 
-interface In { command: string; args: string[]; timeoutMs?: number; maxOutputBytes?: number }
+interface In {
+  command: string;
+  args: string[];
+  project_script?: ProjectScriptDeclaration;
+  timeoutMs?: number;
+  maxOutputBytes?: number;
+}
 interface Out { stdout: string; stderr: string; exitCode: number; durationMs: number }
+
+interface ExecLimits { timeoutMs: number; maxOutputBytes: number; start: number }
 
 /** 命令白名单：仅允许固定命令名，不接受任意拼接（安全红线） */
 const COMMAND_ALLOWLIST = new Set([
@@ -17,8 +34,9 @@ const COMMAND_ALLOWLIST = new Set([
 ]);
 /**
  * 参数级授权：仅有命令名白名单不够，node -e / pwsh -Command / npm exec
- * 都能把任意代码执行包装成“已允许命令”。当前只开放不会执行调用方代码的
- * 版本/帮助形态；需要跑项目脚本时另加显式脚本路径授权，不能在这里放行任意参数。
+ * 都能把任意代码执行包装成“已允许命令”。本通道只开放不会执行调用方代码的
+ * 版本/帮助形态；需要跑项目脚本时走 project_script 的规范化动作授权（见下），
+ * 不能在这里放行任意参数。
  */
 const ALLOWED_ARGS: Record<string, ReadonlyArray<ReadonlyArray<string>>> = {
   node: [['--version'], ['-v'], ['--help'], ['-h']],
@@ -47,12 +65,17 @@ export const tool: ToolDefinition<In, Out> = {
   name: 'pwsh',
   shard: 'tools',
   tier: 'specific',
-  description: '白名单命令执行，args 数组不经 shell 解释，带超时与输出上限',
+  description: '白名单命令执行，args 数组不经 shell 解释，带超时与输出上限；项目脚本须先声明规范化动作并经审批',
   inputSchema: PwshInput,
   outputSchema: PwshOutput,
   errors: [
     { code: 'E_COMMAND_NOT_ALLOWED', meaning: '命令不在白名单' },
     { code: 'E_COMMAND_ARGS_NOT_ALLOWED', meaning: '参数形态未授权（禁止 -e/-Command/-File/exec 等任意执行入口）' },
+    { code: 'E_PWSH_APPROVAL_REQUIRED', meaning: '执行项目脚本动作必须先经审批，且审批需批准且未终结' },
+    { code: 'E_PWSH_ACTION_INVALID', meaning: '规范化动作声明非法（路径/扩展名/runner/参数形态/白名单）' },
+    { code: 'E_PWSH_ARG_NOT_ALLOWED', meaning: '参数不在项目脚本动作声明的 args_allowlist 内' },
+    { code: 'E_PWSH_ACTION_MISMATCH', meaning: '审批绑定的规范化动作与本次执行不一致（参数顺序/追加/换路径/跨动作兑换）' },
+    { code: 'E_PWSH_SCRIPT_NOT_FOUND', meaning: '项目脚本不存在、不是普通文件或不在允许根内' },
     { code: 'E_TIMEOUT', meaning: '执行超时' },
     { code: 'E_OUTPUT_TOO_LARGE', meaning: '输出超过上限，显式失败且不返回被截断内容' },
     { code: 'E_COMMAND_FAILED', meaning: '命令无法启动或执行失败（没有退出码）' },
@@ -68,57 +91,85 @@ export const tool: ToolDefinition<In, Out> = {
   exposures: ['agent', 'http', 'internal'],
   permissions: ['command.exec'],
   limits: { max_output_bytes: 1024 * 1024, max_timeout_ms: 120_000 },
-  run: async (input) => {
+  run: async (input, ctx) => {
+    const limits: ExecLimits = {
+      timeoutMs: input.timeoutMs ?? 30000,
+      maxOutputBytes: input.maxOutputBytes ?? 1048576,
+      start: performance.now(),
+    };
+    if (input.project_script) return runProjectAction(input, ctx, limits);
+
     const command = input.command;
     if (!COMMAND_ALLOWLIST.has(command)) {
       throw new Error(`E_COMMAND_NOT_ALLOWED: 命令 ${command} 不在白名单`);
     }
     authorizeArgs(command, input.args);
-    const timeoutMs = input.timeoutMs ?? 30000;
-    const maxOutputBytes = input.maxOutputBytes ?? 1048576;
-    const start = performance.now();
-
-    try {
-      // shell:false 是 execa 默认，这里显式写出，防止未来误开 shell:true。
-      // encoding:'buffer' 让 maxBuffer 按字节计数，与 maxOutputBytes 的语义一致。
-      const result = await execa(command, input.args, {
-        shell: false,
-        timeout: timeoutMs,
-        killDescendants: true,
-        maxBuffer: maxOutputBytes,
-        encoding: 'buffer',
-        windowsHide: true,
-      });
-      return {
-        stdout: decodeOutput(result.stdout, maxOutputBytes),
-        stderr: decodeOutput(result.stderr, maxOutputBytes),
-        exitCode: result.exitCode ?? 0,
-        durationMs: Math.round(performance.now() - start),
-      };
-    } catch (err) {
-      const e = err as {
-        timedOut?: boolean; isMaxBuffer?: boolean; exitCode?: number;
-        stdout?: string | Uint8Array; stderr?: string | Uint8Array; message?: string;
-      };
-      if (e.timedOut) throw new Error('E_TIMEOUT: 命令执行超时');
-      // execa 触发 maxBuffer 时进程已终止、可能带 exitCode=0，必须先于退出码分支判断，
-      // 否则会被当成正常结果，把被截断的输出冒充成完整输出。
-      if (e.isMaxBuffer) {
-        throw new Error(`E_OUTPUT_TOO_LARGE: 输出超过上限 ${maxOutputBytes} 字节，已终止且不返回截断内容`);
-      }
-      if (typeof e.exitCode === 'number') {
-        // 非零退出是正常执行结果，返回结构化输出而非抛异常
-        return {
-          stdout: decodeOutput(e.stdout, maxOutputBytes),
-          stderr: decodeOutput(e.stderr, maxOutputBytes),
-          exitCode: e.exitCode,
-          durationMs: Math.round(performance.now() - start),
-        };
-      }
-      throw new Error(`E_COMMAND_FAILED: ${e.message ?? '执行失败'}`);
-    }
+    return execute(command, input.args, limits);
   },
 };
+
+/**
+ * 规范化动作执行通道：重新规范化 → 校验审批绑定 → 只执行该动作的 argv。
+ * 参数顺序、追加参数、换脚本路径都会改变规范化哈希，从而 E_PWSH_ACTION_MISMATCH。
+ */
+async function runProjectAction(input: In, ctx: ToolContext, limits: ExecLimits): Promise<Out> {
+  const action = normalizeProjectAction(input.project_script);
+  // 期望命令形态必须与规范化动作一致，且不得再夹带 raw 参数（参数只能来自 args_allowlist 校验过的数组）。
+  if (input.command !== action.runner) {
+    throw new Error(`E_PWSH_ACTION_INVALID: 项目脚本动作的 command 必须是 ${action.runner}，实际 ${input.command}`);
+  }
+  if (input.args.length !== 0) {
+    throw new Error('E_PWSH_ACTION_INVALID: 项目脚本动作的参数只能写在 project_script.args，command 通道不得追加参数');
+  }
+  // 审批校验先于路径解析：未审批的调用连脚本文件都不该碰。
+  assertProjectActionApproved(ctx, input, action);
+  const resolved = await resolveProjectAction(action);
+  const argv = projectActionArgv(action, resolved.absolute_script);
+  return execute(argv[0]!, argv.slice(1), limits);
+}
+
+async function execute(command: string, args: string[], limits: ExecLimits): Promise<Out> {
+  const { timeoutMs, maxOutputBytes, start } = limits;
+  try {
+    // shell:false 是 execa 默认，这里显式写出，防止未来误开 shell:true。
+    // encoding:'buffer' 让 maxBuffer 按字节计数，与 maxOutputBytes 的语义一致。
+    const result = await execa(command, args, {
+      shell: false,
+      timeout: timeoutMs,
+      killDescendants: true,
+      maxBuffer: maxOutputBytes,
+      encoding: 'buffer',
+      windowsHide: true,
+    });
+    return {
+      stdout: decodeOutput(result.stdout, maxOutputBytes),
+      stderr: decodeOutput(result.stderr, maxOutputBytes),
+      exitCode: result.exitCode ?? 0,
+      durationMs: Math.round(performance.now() - start),
+    };
+  } catch (err) {
+    const e = err as {
+      timedOut?: boolean; isMaxBuffer?: boolean; exitCode?: number;
+      stdout?: string | Uint8Array; stderr?: string | Uint8Array; message?: string;
+    };
+    if (e.timedOut) throw new Error('E_TIMEOUT: 命令执行超时');
+    // execa 触发 maxBuffer 时进程已终止、可能带 exitCode=0，必须先于退出码分支判断，
+    // 否则会被当成正常结果，把被截断的输出冒充成完整输出。
+    if (e.isMaxBuffer) {
+      throw new Error(`E_OUTPUT_TOO_LARGE: 输出超过上限 ${maxOutputBytes} 字节，已终止且不返回截断内容`);
+    }
+    if (typeof e.exitCode === 'number') {
+      // 非零退出是正常执行结果，返回结构化输出而非抛异常
+      return {
+        stdout: decodeOutput(e.stdout, maxOutputBytes),
+        stderr: decodeOutput(e.stderr, maxOutputBytes),
+        exitCode: e.exitCode,
+        durationMs: Math.round(performance.now() - start),
+      };
+    }
+    throw new Error(`E_COMMAND_FAILED: ${e.message ?? '执行失败'}`);
+  }
+}
 
 /** 解码命令输出；超限显式失败（绝不返回半截内容冒充完整输出） */
 function decodeOutput(value: string | Uint8Array | undefined, maxBytes: number): string {

@@ -20,6 +20,7 @@ const suites = [
   ['departments', ['scripts/smoke-departments.mjs']],
   ['tasks', ['scripts/smoke-tasks.mjs']],
   ['approvals', ['scripts/smoke-approvals.mjs']],
+  ['pwsh-project', ['scripts/smoke-pwsh-project.mjs']],
   ['wait-heartbeat', ['scripts/smoke-wait-heartbeat.mjs']],
   ['wait-bridge', ['scripts/smoke-wait-bridge.mjs']],
   ['run-recovery', ['scripts/smoke-run-recovery.mjs']],

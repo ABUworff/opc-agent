@@ -125,10 +125,33 @@ export const GrepOutput = Type.Object(
 );
 
 /* ---------- pwsh ---------- */
+export const PwshProjectScript = Type.Object(
+  {
+    path: Type.String({
+      minLength: 1,
+      maxLength: 512,
+      description: '项目脚本相对路径（相对数据根 dataRoot，禁止绝对路径/盘符/.. 逃逸），扩展名限 .mjs/.cjs/.js/.ps1',
+    }),
+    runner: Type.Optional(Type.Union([Type.Literal('node'), Type.Literal('pwsh')], {
+      description: '期望命令形态的 runner；缺省按扩展名推导，显式声明时不得与扩展名冲突',
+    })),
+    args: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 300 }), {
+      maxItems: 32,
+      description: '精确参数数组（顺序即执行顺序）；每一项必须命中 args_allowlist',
+    })),
+    args_allowlist: Type.Array(Type.String({ minLength: 1, maxLength: 300 }), {
+      minItems: 1,
+      maxItems: 32,
+      description: '参数白名单：字面值精确匹配，末尾 * 为前缀匹配，禁止裸 *',
+    }),
+  },
+  { ...meta }
+);
 export const PwshInput = Type.Object(
   {
     command: Type.String({ minLength: 1, description: '固定命令名，必须在白名单内' }),
     args: Type.Array(Type.String(), { description: '参数数组，不经 shell 解释' }),
+    project_script: Type.Optional(PwshProjectScript),
     timeoutMs: Type.Optional(Type.Integer({ minimum: 1, maximum: 120000, default: 30000 })),
     maxOutputBytes: Type.Optional(Type.Integer({ minimum: 1, default: 1048576 })),
   },
