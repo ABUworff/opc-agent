@@ -55,7 +55,12 @@ export type HttpTransport = (options: {
   timeoutMs: number;
 }) => Promise<{ status: number; body: string }>;
 
-export function createUndiciTransport(): HttpTransport {
+/** 需要显式释放连接池的发送器（连接测试用：一次探测不能留下常驻 Agent）。 */
+export interface ClosableHttpTransport extends HttpTransport {
+  close(): Promise<void>;
+}
+
+export function createUndiciTransport(): ClosableHttpTransport {
   const { Agent, request } = undici as typeof import('undici');
   // 单实例 Agent：显式配置超时，避免全局默认值随 Node 版本漂移。
   const agent = new Agent({
@@ -63,7 +68,7 @@ export function createUndiciTransport(): HttpTransport {
     headersTimeout: 120_000,
     bodyTimeout: 120_000,
   });
-  return async ({ url, headers, body, timeoutMs }) => {
+  const transport: HttpTransport = async ({ url, headers, body, timeoutMs }) => {
     const res = await request(url, {
       method: 'POST',
       headers: { ...headers, 'content-length': String(Buffer.byteLength(body)) },
@@ -75,6 +80,9 @@ export function createUndiciTransport(): HttpTransport {
     const text = await res.body.text();
     return { status: res.statusCode, body: text };
   };
+  return Object.assign(transport, {
+    close: async () => { await agent.close(); },
+  });
 }
 
 class ModelCallError extends Error {

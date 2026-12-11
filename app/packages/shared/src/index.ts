@@ -10,3 +10,4 @@ export * from './memory.js';
 export * from './memory-schemas.js';
 export * from './tool-governance.js';
 export * from './approval-schemas.js';
+export * from './model-schemas.js';

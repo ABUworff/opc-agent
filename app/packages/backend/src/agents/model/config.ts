@@ -1,11 +1,14 @@
 /**
  * 真实模型配置解析（OpenAI 兼容）。
  * 原则：
- * - 只从环境变量读密钥，绝不写盘、绝不进日志/trace/审核结论。
+ * - 密钥只经 KeyStore 读取（环境变量或进程内存），绝不写盘、绝不进日志/trace/审核结论。
  * - 配置不完整或被安全策略拒绝时，不静默伪装成可用：返回明确的降级原因。
- * - 远程审核涉及内容外发，必须显式确认（OPC_MODEL_CONTENT_EGRESS_ACK=1）。
+ * - 远程审核涉及内容外发，必须显式确认（OPC_MODEL_CONTENT_EGRESS_ACK=1 或设置页显式确认）。
+ * - 取值优先级：环境变量 > dataRoot/model-config.json（设置页保存的非密钥配置）。
+ *   环境变量优先，运维侧的启动配置不会被设置页悄悄覆盖。
  */
 import net from 'node:net';
+import { getKeyStore, readModelConfig } from './config-store.js';
 
 export interface RemoteModelConfig {
   /** 已规范化为 .../chat/completions 的完整端点 */
@@ -50,22 +53,27 @@ const BLOCKED_HOSTS = new Set([
 ]);
 
 export function loadModelSelection(env: NodeJS.ProcessEnv = process.env): ModelSelection {
-  const baseUrl = env[ENV.baseUrl]?.trim();
-  const apiKey = env[ENV.apiKey]?.trim();
-  const modelName = env[ENV.model]?.trim();
+  // 持久化配置是全局单例（一台机器一份模型配置）；损坏时 fail-closed，只用环境变量。
+  const stored = readModelConfig();
+  const persisted = stored.config;
+  const keyStore = getKeyStore(env);
+  const apiKey = keyStore.get() ?? undefined;
+  const baseUrl = env[ENV.baseUrl]?.trim() || persisted?.baseUrl;
+  const modelName = env[ENV.model]?.trim() || persisted?.model;
   const anyConfigured = Boolean(baseUrl || apiKey || modelName);
+  const corruptNote = stored.error ? `；模型配置文件不可用已忽略：${stored.error}` : '';
 
   if (!anyConfigured) {
     return {
       kind: 'fake',
       config: null,
-      degradations: ['fake-model：未配置真实模型（OPC_MODEL_BASE_URL / OPC_MODEL_API_KEY / OPC_MODEL_NAME），语义与风格判断未执行'],
+      degradations: [`fake-model：未配置真实模型（OPC_MODEL_BASE_URL / OPC_MODEL_API_KEY / OPC_MODEL_NAME），语义与风格判断未执行${corruptNote}`],
     };
   }
 
   const missing = [
     !baseUrl && ENV.baseUrl,
-    !apiKey && ENV.apiKey,
+    !apiKey && (keyStore.kind === 'memory' ? '设置页保存的密钥（OPC_MODEL_KEYSTORE=memory）' : ENV.apiKey),
     !modelName && ENV.model,
   ].filter(Boolean) as string[];
   if (missing.length) {
@@ -73,11 +81,12 @@ export function loadModelSelection(env: NodeJS.ProcessEnv = process.env): ModelS
       kind: 'fake',
       config: null,
       // 关键：部分配置不能当成“已接真模型”，也不能悄悄用 fake 冒充语义通过。
-      degradations: [`真实模型配置不完整，缺 ${missing.join(', ')}；已回退 fake-model，语义/风格判断未执行`],
+      degradations: [`真实模型配置不完整，缺 ${missing.join(', ')}；已回退 fake-model，语义/风格判断未执行${corruptNote}`],
     };
   }
 
-  if (env[ENV.egressAck] !== '1') {
+  const egressAck = env[ENV.egressAck] === '1' || persisted?.egressAck === true;
+  if (!egressAck) {
     return {
       kind: 'fake',
       config: null,
@@ -118,9 +127,10 @@ export function loadModelSelection(env: NodeJS.ProcessEnv = process.env): ModelS
     };
   }
 
-  const timeoutMs = clampInt(env[ENV.timeout], 60_000, 1_000, 300_000);
-  const maxOutputTokens = clampInt(env[ENV.maxTokens], 1_500, 128, 16_000);
-  const temperatureRaw = Number(env[ENV.temperature] ?? '0');
+  // 非密钥数值参数同样遵循“环境变量 > 设置页持久化配置 > 默认值”。
+  const timeoutMs = clampInt(env[ENV.timeout], persisted?.timeoutMs ?? 60_000, 1_000, 300_000);
+  const maxOutputTokens = clampInt(env[ENV.maxTokens], persisted?.maxOutputTokens ?? 1_500, 128, 16_000);
+  const temperatureRaw = Number(env[ENV.temperature] ?? persisted?.temperature ?? '0');
   const temperature = Number.isFinite(temperatureRaw) ? Math.min(Math.max(temperatureRaw, 0), 2) : 0;
 
   return {
@@ -150,8 +160,8 @@ function chatCompletionsUrl(url: URL): string {
   return clean.toString();
 }
 
-function clampInt(raw: string | undefined, fallback: number, min: number, max: number): number {
-  if (!raw) return fallback;
+function clampInt(raw: string | number | undefined, fallback: number, min: number, max: number): number {
+  if (raw === undefined || raw === null || raw === '') return fallback;
   const n = Number(raw);
   if (!Number.isFinite(n)) return fallback;
   return Math.min(Math.max(Math.trunc(n), min), max);

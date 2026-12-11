@@ -33,6 +33,12 @@ const HOST = process.env.OPC_HOST ?? '127.0.0.1';
 async function main(): Promise<void> {
   initDb(DATA_ROOT);
 
+  // 设置页写接口的本机一次性令牌：启动时生成，落 <dataRoot>/local-token 给 Electron 主进程读，
+  // 进程重启即失效。日志只打路径，绝不打令牌本身。
+  const { ensureLocalToken, LOCAL_TOKEN_HEADER: tokenHeader } = await import('./api/local-token.js');
+  const localToken = ensureLocalToken(DATA_ROOT);
+  console.log(`[backend] local-token file=${localToken.file} (写接口需要 ${tokenHeader} 头，重启即失效)`);
+
   // registry 扫描 src/tools 下的分片目录（dev 用 .ts，build 用 .js）
   const toolsDir = path.join(__dirname, 'tools');
   await loadTools(toolsDir);
