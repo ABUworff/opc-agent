@@ -53,7 +53,7 @@ function defaultBinary(): string {
     // 交付布局：opc-agent/bin/cu-server.exe（后端可执行文件同级）
     path.resolve(process.execPath, '..', 'bin', exe),
     path.join(appRoot, 'bin', exe),
-    // 开发布局：./app/relay-2.0/target/debug/cu-server.exe
+    // 开发布局：<repo>/relay-2.0/target/debug/cu-server.exe
     path.join(appRoot, '..', 'relay-2.0', 'target', 'debug', exe),
   ].filter((p): p is string => Boolean(p));
   return candidates.find((p) => fs.existsSync(p)) ?? candidates.at(-1)!;

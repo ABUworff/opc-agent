@@ -57,10 +57,10 @@ test('OPC_DATA_DIR 空字符串和纯空白均视为未设置', () => {
 test('源码模式保持 app/data 与 release 运行根/data 两种旧布局', () => {
   const source = resolveDataRoot(winOptions({
     isPackaged: false,
-    appPath: './app/app/packages/frontend',
+    appPath: 'E:/work/opc-agent/app/packages/frontend',
   }));
   assert.equal(source.mode, 'source');
-  assert.equal(source.dataRoot, 'E:\\opc-agent\\app\\data');
+  assert.equal(source.dataRoot, 'E:\\work\\opc-agent\\app\\data');
   assert.equal(source.checkLegacyMigration, false);
 
   const release = resolveDataRoot(winOptions({

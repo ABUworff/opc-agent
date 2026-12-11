@@ -6,7 +6,7 @@
 ## 打开方式
 
 ```bash
-cd ./app
+cd "$(git rev-parse --show-toplevel)"
 node design/demos/_serve.js     # 然后打开 http://127.0.0.1:4599/settings/index.html
 ```
 
