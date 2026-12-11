@@ -1,0 +1,51 @@
+name: CI
+
+# 目的：每次改动都证明三端能编译、工具层 17 套真实后端 smoke 全绿。
+# Windows 是主平台（打包产物、路径语义、Electron 都以 Windows 为准）；
+# ubuntu-latest 一起跑，是为了尽早发现跨平台假设（路径分隔符、大小写敏感、CRLF）。
+# ubuntu 不需要额外装构建工具：better-sqlite3 13.2.0 的 npm 包里自带
+# prebuilds/linux-x64.node，且没有 install 脚本，不会触发 node-gyp；
+# 工具层 smoke 用的是 0 号临时端口，也不依赖任何 Windows 专有命令。
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - windows-latest
+          - ubuntu-latest
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          # 与 app/package.json 的 engines（>=22.19.0）一致；精确版本来自仓库根的 .nvmrc
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck (shared / backend / frontend)
+        run: npm run typecheck
+
+      - name: Smoke (17-suite tool layer)
+        run: npm run smoke:tool-layer
