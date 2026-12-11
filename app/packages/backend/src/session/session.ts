@@ -31,6 +31,20 @@ export function getSession(sessionId: string, tenantId?: string): Session | null
   return row ? mapRow(row) : null;
 }
 
+/**
+ * 业务会话列表：只列 kind='business' 且排除 memory- 内部会话（独立 agent session 与记忆会话
+ * 不混入业务列表）。GET /api/sessions 的只读聚合，路由层不再自己拼 SQL。
+ */
+export function listBusinessSessions(tenantId: string, limit = 20): Session[] {
+  const rows = getDb().sqlite.prepare(`
+    SELECT session_id, tenant_id, status, created_at, updated_at, checkpoint, kind, agent, parent_session_id
+    FROM sessions
+    WHERE tenant_id = ? AND kind = 'business' AND session_id NOT LIKE 'memory-%'
+    ORDER BY updated_at DESC LIMIT ?
+  `).all(tenantId, Math.min(200, Math.max(1, Math.trunc(limit)))) as Array<Record<string, unknown>>;
+  return rows.map(mapRow);
+}
+
 export function updateStatus(sessionId: string, tenantId: string, status: SessionStatus): Session | null {
   const ts = now();
   tx(() => {

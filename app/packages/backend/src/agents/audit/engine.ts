@@ -251,9 +251,13 @@ export async function runAudit(input: AuditCheckInput, ctx: AuditEngineContext):
       } catch (err) {
         modelStatus = 'degraded';
         const raw = err instanceof Error ? err.message : String(err);
-        const code = err instanceof Error && raw.includes('E_TIMEOUT')
-          ? 'E_MODEL_TIMEOUT'
-          : /^E_MODEL_[A-Z_]+/.exec(raw)?.[0] ?? 'E_MODEL_UNAVAILABLE';
+        // 预算硬阻断来自 model 分片的 budget-guard（E_BUDGET_EXHAUSTED），必须原样归类，
+        // 不能混进 E_MODEL_UNAVAILABLE —— 否则审核结论会误导成“模型不可用”。
+        const code = /^E_BUDGET_EXHAUSTED\b/.test(raw)
+          ? 'E_BUDGET_EXHAUSTED'
+          : err instanceof Error && raw.includes('E_TIMEOUT')
+            ? 'E_MODEL_TIMEOUT'
+            : /^E_MODEL_[A-Z_]+/.exec(raw)?.[0] ?? 'E_MODEL_UNAVAILABLE';
         modelDegradations.push(`${code}: 模型结论层不可用或超时，按 needs_human 处理，不自动放行`);
         modelFindings.push(blocker(code, 'model_unavailable', modelDegradations.at(-1)!, 'model'));
         modelMetrics = { error_code: code };

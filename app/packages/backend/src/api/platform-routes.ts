@@ -12,6 +12,7 @@ import {
 } from '../data/platform-repository.js';
 import { getTool, listTools } from '../tools/registry.js';
 import { invokeByName, type InvokeResult } from '../tools/invoke.js';
+import { traceManagementAction, describeValue } from '../trace/management-trace.js';
 import { getSession } from '../session/session.js';
 import { ensureOwnerConsoleSession, OWNER_CONSOLE_SESSION_ALIAS } from './owner-session.js';
 import { httpStatusForCode } from './routes.js';
@@ -76,11 +77,22 @@ export async function handlePlatformRoute(ctx: PlatformRouteContext): Promise<bo
   if (segments[1] === 'cu' && segments[2] === 'permission' && method === 'POST') {
     if (actor.type === 'agent') throw new Error('E_PERMISSION_DENIED: 只有 owner/admin 可调整 CU 权限');
     const body = asRecord(ctx.body);
+    const sessionId = String(body.session_id ?? '');
+    const targetAgent = body.agent_id ? String(body.agent_id) : '';
+    const permissionValue = String(body.permission ?? '');
     const { setSessionPermission } = await import('../tools/tools/cu-policy.js');
-    const permission = setSessionPermission({
-      tenantId, sessionId: String(body.session_id ?? ''), agentId: body.agent_id ? String(body.agent_id) : '',
-      permission: String(body.permission ?? ''), actor, reason: typeof body.reason === 'string' ? body.reason : undefined,
-    });
+    // 权限变更属于管理动作：补一条 trace，input 只留谁的哪个会话改成了什么，不含理由原文。
+    const permission = await traceManagementAction({
+      tenantId, action: 'platform.cu.permission', actor, sessionId, agentId: targetAgent || null,
+    }, {
+      session_id: sessionId || null,
+      agent_id: targetAgent || null,
+      permission: permissionValue,
+      has_reason: typeof body.reason === 'string' && body.reason.length > 0,
+    }, () => setSessionPermission({
+      tenantId, sessionId, agentId: targetAgent,
+      permission: permissionValue, actor, reason: typeof body.reason === 'string' ? body.reason : undefined,
+    }));
     send(res, 200, { permission });
     return true;
   }
@@ -88,14 +100,26 @@ export async function handlePlatformRoute(ctx: PlatformRouteContext): Promise<bo
     if (actor.type === 'agent') throw new Error('E_PERMISSION_DENIED: 只有 owner/admin 可急停或恢复 CU');
     const body = asRecord(ctx.body);
     const stopped = body.stopped !== false;
+    const scopeSession = body.session_id ? String(body.session_id) : '';
     const { setStopped } = await import('../tools/tools/cu-policy.js');
-    setStopped({
-      tenantId, sessionId: body.session_id ? String(body.session_id) : undefined,
-      stopped, reason: typeof body.reason === 'string' ? body.reason : undefined, actor,
+    // 急停是全租户/全会话级的治理动作，执行器停止也放在同一条 trace 的耗时里。
+    await traceManagementAction({
+      tenantId, action: 'platform.cu.estop', actor, sessionId: scopeSession,
+    }, {
+      stopped,
+      scope: scopeSession ? 'session' : 'global',
+      session_id: scopeSession || null,
+      has_reason: typeof body.reason === 'string' && body.reason.length > 0,
+    }, async () => {
+      setStopped({
+        tenantId, sessionId: body.session_id ? scopeSession : undefined,
+        stopped, reason: typeof body.reason === 'string' ? body.reason : undefined, actor,
+      });
+      const { getCuAdapter } = await import('../tools/tools/cu-adapter.js');
+      if (stopped) getCuAdapter().stop();
+      else getCuAdapter().reset();
+      return { stopped };
     });
-    const { getCuAdapter } = await import('../tools/tools/cu-adapter.js');
-    if (stopped) getCuAdapter().stop();
-    else getCuAdapter().reset();
     send(res, 200, { stopped });
     return true;
   }
@@ -104,31 +128,46 @@ export async function handlePlatformRoute(ctx: PlatformRouteContext): Promise<bo
     const body = asRecord(ctx.body);
     const response = typeof body.response === 'string' ? body.response.trim() : '';
     if (!response || response.length > 4000) throw new Error('E_SCHEMA_INVALID: response 长度必须为 1–4000');
-    const request = getDb().sqlite.prepare(`
-      SELECT * FROM owner_requests WHERE id=? AND tenant_id=?
-    `).get(segments[2], tenantId) as Record<string, unknown> | undefined;
-    if (!request) throw new Error('E_OWNER_REQUEST_NOT_FOUND');
-    if (request.status === 'responded') {
-      send(res, 200, { request_id: request.id, status: 'responded', response: request.response, duplicate: true });
+    // 读写都走 owner_requests 仓储：路由不再自己拼 SELECT/UPDATE，也不在路由里判幂等。
+    const { respondOwnerRequest } = await import('../data/owner-requests.js');
+    const answered = respondOwnerRequest(tenantId, segments[2], response);
+    if (answered.duplicate) {
+      send(res, 200, {
+        request_id: answered.request_id, status: answered.status,
+        response: answered.response, duplicate: true,
+      });
       return true;
     }
-    const at = new Date().toISOString();
-    getDb().sqlite.prepare(`
-      UPDATE owner_requests SET status='responded', response=?, responded_at=? WHERE id=? AND tenant_id=? AND status='pending'
-    `).run(response, at, request.id, tenantId);
     const { resolveMatchingEvent } = await import('../runtime/wait-service.js');
-    await resolveMatchingEvent(tenantId, 'owner', { request_id: request.id }, { response, responded_at: at });
-    send(res, 200, { request_id: request.id, status: 'responded', response, responded_at: at });
+    await resolveMatchingEvent(tenantId, 'owner', { request_id: answered.request_id }, {
+      response: answered.response, responded_at: answered.responded_at,
+    });
+    send(res, 200, {
+      request_id: answered.request_id, status: answered.status,
+      response: answered.response, responded_at: answered.responded_at,
+    });
     return true;
   }
   if (segments[1] === 'agents' && segments[2] === 'runs' && method === 'POST') {
     const body = asRecord(ctx.body);
+    const agentId = String(body.agent_id ?? '');
+    const requestedSession = typeof body.session_id === 'string' ? body.session_id.trim() : '';
     const { startAgentRun } = await import('../runtime/agent-loop.js');
-    const run = await startAgentRun({
+    // 起运行是管理动作里唯一有真实副作用的入口：补一条 trace（只记谁/对谁/入参规模，不记正文）。
+    const run = await traceManagementAction({
+      tenantId, action: 'platform.agent_run.start', actor, agentId: agentId || null,
+      sessionId: requestedSession
+        || ((result) => String((result as { session_id?: unknown } | null)?.session_id ?? '')),
+    }, {
+      agent_id: agentId || null,
+      session_id: requestedSession || null,
+      has_idempotency_key: typeof body.idempotency_key === 'string' && body.idempotency_key.length > 0,
+      input: describeValue(body.input ?? body),
+    }, () => startAgentRun({
       tenantId, agentId: String(body.agent_id ?? ''), input: body.input ?? body,
       sessionId: typeof body.session_id === 'string' ? body.session_id : undefined,
       idempotencyKey: typeof body.idempotency_key === 'string' ? body.idempotency_key : undefined,
-    });
+    }));
     send(res, 202, run);
     return true;
   }

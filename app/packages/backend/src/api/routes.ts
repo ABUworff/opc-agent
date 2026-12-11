@@ -13,12 +13,13 @@ import {
   type HealthOutput,
 } from '@opc-agent/shared';
 import { queryTraces } from '../trace/tracer.js';
-import { getSession, createSession } from '../session/session.js';
+import { getSession, createSession, listBusinessSessions } from '../session/session.js';
 import { ensureOwnerConsoleSession, OWNER_CONSOLE_SESSION_ALIAS } from './owner-session.js';
 import { ensureTenant } from '../data/tenant.js';
 import { getDb } from '../data/db.js';
 import { eventQueue } from '../trigger/queue.js';
 import { simulateOutreach } from '../trigger/index.js';
+import { LOCAL_TOKEN_HEADER } from './local-token.js';
 
 const ajv = new Ajv({ allErrors: true, strict: false });
 const validateCreateSession = ajv.compile(CreateSessionInput);
@@ -78,13 +79,7 @@ const routes: Record<string, Partial<Record<string, Route>>> = {
         return;
       }
       // 只列业务会话：独立 agent session（§10-2）与 memory session 不混入业务列表。
-      const rows = getDb().sqlite.prepare(`
-        SELECT session_id, tenant_id, status, created_at, updated_at, checkpoint
-        FROM sessions
-        WHERE tenant_id = ? AND kind = 'business' AND session_id NOT LIKE 'memory-%'
-        ORDER BY updated_at DESC LIMIT 20
-      `).all(tenantId);
-      sendJson(res, 200, { sessions: rows });
+      sendJson(res, 200, { sessions: listBusinessSessions(tenantId) });
     },
     POST: async (req, res, _url) => {
       const body = await readBody(req);
@@ -599,8 +594,9 @@ export async function handleRequest(req: IncomingMessage, res: ServerResponse, c
   if (method === 'OPTIONS') {
     res.writeHead(204, {
       ...(origin ? { 'access-control-allow-origin': origin } : {}),
-      'access-control-allow-methods': 'GET,POST,OPTIONS',
-      'access-control-allow-headers': 'content-type',
+      // 设置页写接口要带本机一次性令牌头，并用 PUT/DELETE，预检必须放行。
+      'access-control-allow-methods': 'GET,POST,PUT,DELETE,OPTIONS',
+      'access-control-allow-headers': `content-type,${LOCAL_TOKEN_HEADER}`,
     });
     res.end();
     return;
@@ -608,13 +604,15 @@ export async function handleRequest(req: IncomingMessage, res: ServerResponse, c
 
   // 精确匹配优先；只有 /api/sessions/<uuid> 形态才回退到动态路由
   const isPlatform = pathname === '/api/platform' || pathname.startsWith('/api/platform/');
+  // 设置页模型配置（/api/model/*）由专用子路由处理：写接口要求本机一次性令牌。
+  const isModel = pathname === '/api/model' || pathname.startsWith('/api/model/');
   const isSessionDetail = /^\/api\/sessions\/[^/]+$/.test(pathname);
   const isSessionResume = /^\/api\/sessions\/[^/]+\/resume$/.test(pathname);
   const dynamicKey = isSessionResume ? '/api/sessions/:id/resume'
     : isSessionDetail ? '/api/sessions/:id' : '';
   const key = routes[pathname] ? pathname : dynamicKey;
   const handler = key ? routes[key]?.[method] : undefined;
-  if (!handler && !isPlatform) {
+  if (!handler && !isPlatform && !isModel) {
     sendJson(res, 404, { error: { code: 'E_ROUTE_NOT_FOUND', message: `${method} ${pathname} 不存在` } });
     return;
   }
@@ -638,6 +636,12 @@ export async function handleRequest(req: IncomingMessage, res: ServerResponse, c
         req, res, url, segments: pathname.split('/').filter(Boolean).slice(1), body,
         actor: { type: 'owner', id: 'owner' },
       });
+      if (handled) return;
+    }
+    if (isModel) {
+      const body = method === 'GET' || method === 'HEAD' ? {} : await readBody(req);
+      const { handleModelRoute } = await import('./model-routes.js');
+      const handled = await handleModelRoute({ req, res, url, body });
       if (handled) return;
     }
     if (handler) await handler(req, res, url, ctx);

@@ -266,6 +266,82 @@ ipcMain.handle('data:root-info', () => DATA_ROOT_INFO);
 const backendPort = Number(process.env.OPC_PORT ?? '') || undefined;
 const backendBase = process.env.OPC_BACKEND_URL ?? `http://127.0.0.1:${backendPort ?? 4317}`;
 
+/* ── 模型配置（设置页真实状态）：主进程代发请求并带上本机一次性令牌 ──
+   设计边界：
+   - 一次性令牌由后端启动时写到 <DATA_ROOT>/local-token，这里按同一份数据根读取；
+     令牌只用于本进程到本机后端的请求头，不落盘、不写日志、绝不回传 renderer。
+   - renderer 只传“配置内容”，不传目标地址；能请求哪个后端由主进程固定。
+   - 后端返回体原样回传（后端本身已保证不含密钥），主进程不再二次加工。 */
+const LOCAL_TOKEN_FILE = 'local-token';
+
+/** 读本机一次性令牌；读不到返回 null（后端可能还没起，或不是同一数据根）。 */
+function readLocalToken(): string | null {
+  try {
+    const raw = fs.readFileSync(path.join(DATA_ROOT, LOCAL_TOKEN_FILE), 'utf8').trim();
+    return raw || null;
+  } catch {
+    return null;
+  }
+}
+
+interface BackendCallResult {
+  ok: boolean;
+  status: number;
+  /** 后端响应体（成功或错误信封）；网络层失败时为 null */
+  body: unknown;
+  /** 网络层失败原因（不含令牌） */
+  error?: string;
+}
+
+/** 调后端 /api/model/*：写接口带 x-opc-local-token，读接口不需要。 */
+async function callModelApi(
+  pathname: string,
+  init: { method: 'GET' | 'PUT' | 'POST' | 'DELETE'; body?: unknown; requireToken?: boolean },
+): Promise<BackendCallResult> {
+  const headers: Record<string, string> = { accept: 'application/json' };
+  if (init.body !== undefined) headers['content-type'] = 'application/json';
+  if (init.requireToken) {
+    const token = readLocalToken();
+    if (!token) {
+      return {
+        ok: false,
+        status: 0,
+        body: null,
+        error: `读不到本机一次性令牌（${path.join(DATA_ROOT, LOCAL_TOKEN_FILE)}）：后端可能尚未启动完成，请稍后重试`,
+      };
+    }
+    headers['x-opc-local-token'] = token;
+  }
+  try {
+    const res = await fetch(`${backendBase}${pathname}`, {
+      method: init.method,
+      headers,
+      ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
+    });
+    const text = await res.text();
+    let body: unknown = null;
+    try { body = text ? JSON.parse(text) : null; } catch { body = { error: { code: 'E_BACKEND_BAD_JSON', message: text.slice(0, 300) } }; }
+    return { ok: res.ok, status: res.status, body };
+  } catch (err) {
+    // 只报网络错误类别，绝不把请求头（含令牌）带进错误文本。
+    return { ok: false, status: 0, body: null, error: `无法连接本地后端：${err instanceof Error ? err.message : String(err)}` };
+  }
+}
+
+ipcMain.handle('settings:model:get', () => callModelApi('/api/model/config', { method: 'GET' }));
+ipcMain.handle('settings:model:save', (_event, input: unknown) => {
+  // 只允许对象；具体字段由后端 draft-07 校验（main 不做第二套规则，避免两处漂移）。
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    return { ok: false, status: 400, body: { error: { code: 'E_SCHEMA_INVALID', message: '配置必须是对象' } } };
+  }
+  return callModelApi('/api/model/config', { method: 'PUT', body: input, requireToken: true });
+});
+ipcMain.handle('settings:model:test', (_event, input: unknown) => {
+  const body = input && typeof input === 'object' && !Array.isArray(input) ? input : {};
+  return callModelApi('/api/model/test', { method: 'POST', body, requireToken: true });
+});
+ipcMain.handle('settings:model:clear-key', () => callModelApi('/api/model/key', { method: 'DELETE', requireToken: true }));
+
 /** 安装包内后端 exe：由 forge extraResource 放到 resources/ 根目录（bin/ 同级）。 */
 function packagedBackendExe(): string | undefined {
   if (!app.isPackaged) return undefined;

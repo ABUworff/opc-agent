@@ -10,6 +10,8 @@
  *   `swarms.depth`/`swarm_members.depth`，也能沿 `sessions.parent_session_id` 链反查父子关系。
  *   子 Swarm 的 depth 恒为父 depth+1。
  * - 硬上限取 `HARD_LIMITS`（成员 8 / 深度 3 / 预算 1e6）；入参只能收紧，不能放大。
+ * - 成员 Agent 走最小工具授权：只写 `tool_grants` 里的只读子集（read/glob/grep/tool_search，
+ *   见 member-grants.ts），实际调用仍由 invoke → policy 统一判定；终态归档时撤销本 Swarm 授予的行。
  * - 所有 SQL 都带 tenant_id；跨租户与跨 Agent 一律按“不存在”处理（E_SWARM_NOT_FOUND）。
  * - 取消的全部副作用都用条件 UPDATE 守卫；重复取消不重复写审计/事件/状态。
  * - 本文件只做数据与编排，不导出 `tool`，注册表不会把它当工具扫描。
@@ -22,6 +24,9 @@ import { emitPlatformEvent, newId, nowIso, recordAudit } from '../data/platform-
 import { getSession } from '../session/session.js';
 import { cancelWait, listWaits } from '../runtime/wait-service.js';
 import { requestRunCancel, startAgentRun } from '../runtime/agent-loop.js';
+import {
+  grantSwarmMemberTools, resolveSwarmMemberTools, revokeSwarmMemberGrants,
+} from './member-grants.js';
 
 export type SqlRow = Record<string, unknown>;
 
@@ -410,7 +415,11 @@ export function reconcileSwarm(tenantId: string, swarmId: string): SwarmDetail {
   const swarmChanged = nextSwarmStatus !== currentStatus || usedBudget !== currentUsed || needsResult;
   if (!transitions.length && !swarmChanged) {
     // 已经终态（或刚被取消）却还有成员 Agent 未归档时，这里补齐；重复调用不产生任何变化。
-    if (TERMINAL_SWARM_STATUSES.has(nextSwarmStatus)) archiveMemberAgents(tenantId, swarmId, nowIso());
+    if (TERMINAL_SWARM_STATUSES.has(nextSwarmStatus)) {
+      const retiredAt = nowIso();
+      archiveMemberAgents(tenantId, swarmId, retiredAt);
+      revokeSwarmMemberGrants(tenantId, swarmId, retiredAt);
+    }
     return reload(tenantId, swarmId);
   }
 
@@ -475,7 +484,11 @@ export function reconcileSwarm(tenantId: string, swarmId: string): SwarmDetail {
     }
     // 终态后归档成员 Agent：释放租户 Agent 配额（行保留，审计不丢）。
     // 归档要求成员运行已终态；条件不满足时推迟，等下一次 reconcile 补齐。
-    if (TERMINAL_SWARM_STATUSES.has(nextSwarmStatus)) archiveMemberAgents(tenantId, swarmId, at);
+    // 同一门槛下撤销本 Swarm 自己授予的成员工具授权（只认 source=swarm + swarm_id 标记）。
+    if (TERMINAL_SWARM_STATUSES.has(nextSwarmStatus)) {
+      archiveMemberAgents(tenantId, swarmId, at);
+      revokeSwarmMemberGrants(tenantId, swarmId, at);
+    }
   });
   return reload(tenantId, swarmId);
 }
@@ -496,6 +509,13 @@ export interface SpawnSwarmInput {
   max_depth?: number;
   budget?: number;
   parent_swarm_id?: string | null;
+  /** 成员工具子集；必须是只读模板的子集，未给则整份只读模板。超集显式失败。 */
+  member_tools?: string[];
+}
+
+export interface SpawnSwarmResult extends SwarmDetail {
+  /** 本次真实授予每个成员的只读工具集合（落库在 tool_grants，终态归档时撤销）。 */
+  member_tools: string[];
 }
 
 interface PreparedMember {
@@ -522,7 +542,7 @@ function insertAgentSession(
   `).run(sessionId, tenantId, at, at, agentKey.slice(0, 120), parentSessionId);
 }
 
-export async function spawnSwarm(ctx: SwarmContext, input: SpawnSwarmInput): Promise<SwarmDetail> {
+export async function spawnSwarm(ctx: SwarmContext, input: SpawnSwarmInput): Promise<SpawnSwarmResult> {
   const identity = callerIdentity(ctx);
   assertNotSwarmMember(ctx, identity.agentId);
 
@@ -546,6 +566,8 @@ export async function spawnSwarm(ctx: SwarmContext, input: SpawnSwarmInput): Pro
   if (maxDepth > HARD_LIMITS.maxSwarmDepth) {
     fail('E_SWARM_LIMIT_EXCEEDED', `max_depth ${maxDepth} 超过硬上限 ${HARD_LIMITS.maxSwarmDepth}`);
   }
+  // 成员工具：默认整份只读模板；显式声明只允许在这个子集内收紧，超集显式失败（不截断、不提升）。
+  const memberTools = resolveSwarmMemberTools(input.member_tools);
 
   // 深度与父子 Session 绑定：子 Swarm 的协调 Session 挂在父 Swarm 的协调 Session 下。
   let depth = 0;
@@ -678,6 +700,10 @@ export async function spawnSwarm(ctx: SwarmContext, input: SpawnSwarmInput): Pro
       `).run(
         memberId, ctx.tenantId, swarmId, agentId, taskId, sessionId, name, role, task, depth + 1, at, at,
       );
+      // 最小授权真实落库：成员只能调只读模板内的工具，且仍由 invoke → policy 统一判定。
+      grantSwarmMemberTools({
+        tenantId: ctx.tenantId, agentId, swarmId, tools: memberTools, grantedBy: actor.id, at,
+      });
       prepared.push({ memberId, agentId, sessionId, taskId, name, role, task, budget: memberBudget });
     });
     recordAudit({
@@ -685,7 +711,7 @@ export async function spawnSwarm(ctx: SwarmContext, input: SpawnSwarmInput): Pro
       summary: `创建 Swarm（${prepared.length} 名成员，depth=${depth}）`,
       detail: {
         goal: goal.slice(0, 200), depth, max_agents: maxAgents, max_depth: maxDepth,
-        budget, parent_swarm_id: input.parent_swarm_id ?? null,
+        budget, parent_swarm_id: input.parent_swarm_id ?? null, member_tools: memberTools,
         members: prepared.map((member) => ({ member_id: member.memberId, name: member.name, role: member.role })),
       },
       risk: 'medium',
@@ -725,7 +751,7 @@ export async function spawnSwarm(ctx: SwarmContext, input: SpawnSwarmInput): Pro
     failed_to_start: startFailures.length, at: nowIso(),
   });
 
-  return reconcileSwarm(ctx.tenantId, swarmId);
+  return { ...reconcileSwarm(ctx.tenantId, swarmId), member_tools: memberTools };
 }
 
 /* ------------------------------ 查询 / 等待 / 汇总 ------------------------------ */
@@ -912,8 +938,10 @@ export async function cancelSwarm(
         completed_at = COALESCE(completed_at, ?)
       WHERE id = ? AND tenant_id = ? AND (status != 'canceled' OR cancel_requested = 0)
     `).run(at, at, targetId, ctx.tenantId);
-    // 取消即终态：成员 Agent 立刻归档，不再占用租户 Agent 配额（重复取消幂等）。
+    // 取消即终态：成员 Agent 立刻归档，不再占用租户 Agent 配额（重复取消幂等）；
+    // 同一步撤销本 Swarm 授予的工具授权（别人的 grant 不动）。
     archiveMemberAgents(ctx.tenantId, targetId, at);
+    revokeSwarmMemberGrants(ctx.tenantId, targetId, at);
   }
 
   const changed = counts.members + counts.runs + counts.waits + counts.tasks + counts.children > 0;

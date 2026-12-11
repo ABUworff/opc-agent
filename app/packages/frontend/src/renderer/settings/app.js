@@ -1443,6 +1443,26 @@
     S.provList.forEach(function (pr) { if (pr.id === S.prov) cur = pr; });
     if (!cur) cur = S.provList[0];
     var detail = h("div", "prov-detail");
+    /* 真实模型配置面板（后端状态 + 保存/测试/清除）：真实值优先，放在原型区之上。 */
+    if (window.OPC_MODEL_PANEL) {
+      var realCtx = {
+        rerender: function () { renderPage(); },
+        toast: toast,
+        setStatus: setStatus,
+        confirm: confirmModal,
+      };
+      var realHost = h("div");
+      realHost.id = "modelRealPanel";
+      realHost.appendChild(window.OPC_MODEL_PANEL.render(realCtx));
+      detail.appendChild(realHost);
+      window.OPC_MODEL_PANEL.ensureLoaded(realCtx);
+    }
+    var protoDivider = h("div", "sec");
+    var protoTitle = h("div", "sec-title");
+    protoTitle.appendChild(h("span", null, "服务商列表（界面原型 · 未接后端）"));
+    protoTitle.appendChild(h("span", "muted", "下面这一块仍是设计示例，不写入后端"));
+    protoDivider.appendChild(protoTitle);
+    detail.appendChild(protoDivider);
     var head = h("div", "prov-dhead");
     var hl = h("div");
     var h3 = h("h3", null, cur.name);
@@ -1835,6 +1855,7 @@
   }
 
   /* 真实信息：后端连接状态与版本号。
+     模型服务商页的「真实模型配置」已接后端（见 model-panel.js）；
      其余控制项目前只在本机生效，尚未接后端持久化 —— 界面如实标注，不假装已保存到服务端。 */
   function syncRealInfo() {
     if (!window.opcSettings) return;

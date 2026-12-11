@@ -73,6 +73,7 @@ export const SWARM_ERRORS = [
   { code: 'E_SWARM_DEPTH_EXCEEDED', meaning: '嵌套深度超过硬上限 3 或父 Swarm 的 max_depth' },
   { code: 'E_SWARM_BUDGET_EXCEEDED', meaning: '成员预算合计或请求预算超过 Swarm 预算上限' },
   { code: 'E_SWARM_RECURSION_DENIED', meaning: 'Swarm 成员 Agent 再次创建 Swarm（禁止递归生成）' },
+  { code: 'E_SWARM_TOOL_NOT_ALLOWED', meaning: 'member_tools 声明了只读模板之外的（写类）工具；成员授权不能提升，超集显式失败' },
   { code: 'E_SWARM_TERMINAL', meaning: 'Swarm 已完成/失败/取消，不能继续派生或写入' },
   { code: 'E_AGENT_LIMIT_EXCEEDED', meaning: '新增成员 Agent 会超过每租户 Agent 上限' },
   { code: 'E_SWARM_TIMEOUT', meaning: 'swarm_wait 在 wait_ms 内未等到全部成员终态，返回真实未完成状态' },

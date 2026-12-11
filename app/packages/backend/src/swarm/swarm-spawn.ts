@@ -8,6 +8,7 @@ import {
   nullableStr, number, object, str, swarmEntity, swarmOut, swarmStatusEnum,
 } from './contracts.js';
 import { spawnSwarm, type SpawnSwarmInput } from './service.js';
+import { SWARM_MEMBER_READONLY_TOOLS, SWARM_MEMBER_WRITE_TOOLS } from './member-grants.js';
 
 const memberSpec = nested({
   name: str('成员名称，同一 Swarm 内唯一（1..60 字）'),
@@ -29,6 +30,11 @@ export const tool = defineSwarmTool<SpawnSwarmInput, Record<string, unknown>>({
     max_depth: integer(0),
     budget: number(1),
     parent_swarm_id: nullableStr(`嵌套时传入父 Swarm id；子 Swarm depth=父+1，硬上限 ${HARD_LIMITS.maxSwarmDepth}`),
+    member_tools: {
+      type: 'array', items: str(), uniqueItems: true, maxItems: 32,
+      description: `成员工具子集，必须在只读模板内（默认 ${SWARM_MEMBER_READONLY_TOOLS.join('/')}）；`
+        + `写类 ${SWARM_MEMBER_WRITE_TOOLS.join('/')} 默认不授予，声明超集返回 E_SWARM_TOOL_NOT_ALLOWED`,
+    },
   }, ['goal', 'members']),
   outputSchema: object({
     swarm: swarmEntity,
@@ -37,8 +43,9 @@ export const tool = defineSwarmTool<SpawnSwarmInput, Record<string, unknown>>({
     depth: integer(0),
     members: membersArray,
     counts: countsEntity,
+    member_tools: { type: 'array', items: str(), description: '本次真实授予每个成员的只读工具集合' },
     duplicate: bool('保留字段：spawn 不做幂等复用，重复调用会创建新的 Swarm'),
-  }, ['swarm', 'swarm_id', 'status', 'depth', 'members', 'counts', 'duplicate']),
+  }, ['swarm', 'swarm_id', 'status', 'depth', 'members', 'counts', 'member_tools', 'duplicate']),
   risk: 'medium',
   idempotent: false,
   timeoutMs: 30_000,
@@ -77,6 +84,7 @@ export const tool = defineSwarmTool<SpawnSwarmInput, Record<string, unknown>>({
       depth: detail.swarm.depth,
       members: detail.members.map(memberOut),
       counts: countsOut(detail.counts),
+      member_tools: [...detail.member_tools],
       duplicate: false,
     };
   },

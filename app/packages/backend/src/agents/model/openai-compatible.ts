@@ -17,6 +17,7 @@ import type {
 } from '@opc-agent/shared';
 import type { AuditModelDecision, AuditModelInput, ModelAdapter } from '../fake-model.js';
 import type { RemoteModelConfig } from './config.js';
+import { assertModelBudgetAllows } from './budget-guard.js';
 
 export interface ModelCallTrace {
   /** 仅主机名，不含路径/查询串/密钥 */
@@ -47,7 +48,14 @@ const PROMPT_VERSION = 'opc-model-v1';
 const MAX_INPUT_CHARS = 60_000;
 const JSON_RESPONSE_HINT = '只输出一个 JSON 对象，不要 Markdown 代码块，不要解释文字。';
 
-/** 外部可注入的 HTTP 发送器，便于用本地桩服务做真实回归。 */
+/**
+ * 外部可注入的 HTTP 发送器，便于用本地桩服务做真实回归。
+ *
+ * 预算绕过的两个字段是**窄口子**：只有连接测试（`connection-test.ts`）会传，
+ * 而且 `skipBudgetGuard` 只有在 `guardPurpose === 'connection_test'` 时才被承认
+ * （见 `budget-guard.assertModelBudgetAllows`）。内容生产/审核/Agent 运行三条路径
+ * 既不传这两个字段，也无法从请求体/外部输入里把它们带进来。
+ */
 export type HttpTransport = (options: {
   url: string;
   headers: Record<string, string>;
@@ -55,11 +63,30 @@ export type HttpTransport = (options: {
   timeoutMs: number;
   /** 取消信号（可选）：超时必须真正打断底层连接，而不只是让上层 promise reject。 */
   signal?: AbortSignal;
+  skipBudgetGuard?: boolean;
+  guardPurpose?: 'connection_test';
 }) => Promise<{ status: number; body: string }>;
 
+/**
+ * 骨架是 master 的 per-request dispatcher（§19.4-3 泄漏修复），不是常驻单实例 Agent。
+ *
+ * 因此**没有 `close()`**：每次请求结束（成功/失败/超时/取消四条路径的 finally）都会
+ * `dispatcher.destroy()` 强制释放，本来就不存在需要显式关闭的常驻连接池；
+ * 留一个空实现的 close() 只会误导后来的人以为这里有资源要管。
+ */
 export function createUndiciTransport(): HttpTransport {
   const { Agent, request } = undici as typeof import('undici');
-  return async ({ url, headers, body, timeoutMs, signal }) => {
+  return async ({ url, headers, body, timeoutMs, signal, skipBudgetGuard, guardPurpose }) => {
+    // 预算硬阻断：最后一道门放在发出请求之前（内容生产/审核/连接测试共用这条传输）。
+    // 只有 skipBudgetGuard=true 且 purpose 恰好是 connection_test 时才允许放行（并在 guard 里留审计）；
+    // 先判预算再建 dispatcher：被拒的调用连一个连接池对象都不该创建。
+    assertModelBudgetAllows({
+      endpointHost: hostOf(url),
+      purpose: guardPurpose === 'connection_test' ? 'connection_test' : 'openai-compatible',
+      skipBudgetGuard: skipBudgetGuard === true,
+      // 只有走排障口子时才解析请求体里的 max_tokens（给审计留“口子有多窄”的证据）。
+      probe: skipBudgetGuard === true ? { maxOutputTokens: probeMaxTokensOf(body), timeoutMs } : undefined,
+    });
     // 每次调用一个独立 dispatcher，结束后无条件回收：复用长生命周期 Agent 又不 close
     // 时，超时/取消后的 socket 会一直挂着（§19.4-3）。
     const dispatcher = new Agent({
@@ -80,7 +107,7 @@ export function createUndiciTransport(): HttpTransport {
       const text = await res.body.text();
       return { status: res.statusCode, body: text };
     } finally {
-      // 成功 / 失败 / 超时三条路径都必须释放；destroy 是强制的，close 会等残留请求。
+      // 成功 / 失败 / 超时 / 取消四条路径都必须释放；destroy 是强制的，close 会等残留请求。
       await dispatcher.destroy().catch(() => {});
     }
   };
@@ -211,6 +238,9 @@ export class OpenAiCompatibleModel implements ModelAdapter {
           },
         };
       } catch (err) {
+        // 预算硬阻断来自 transport（发请求之前就拒绝）：不是网络错误、不该重试，也不该被改写成
+        // E_MODEL_NETWORK —— 必须原样抛给调用方，错误码才是 E_BUDGET_EXHAUSTED。
+        if (err instanceof Error && err.message.startsWith('E_BUDGET_EXHAUSTED')) throw err;
         if (err instanceof ModelCallError && err.code !== 'E_MODEL_RATE_LIMITED' && err.code !== 'E_MODEL_SERVER_ERROR') throw err;
         lastCode = err instanceof ModelCallError ? err.code : 'E_MODEL_NETWORK';
         if (attempt > this.config.maxRetries) {
@@ -509,3 +539,23 @@ function canonicalJson(value: unknown): string {
 }
 
 export { ModelCallError };
+
+/** 探测请求体里的 max_tokens（审计用）；解析失败返回 null。 */
+function probeMaxTokensOf(body: string): number | null {
+  try {
+    const parsed = JSON.parse(body) as { max_tokens?: unknown };
+    return typeof parsed.max_tokens === 'number' && Number.isFinite(parsed.max_tokens)
+      ? Math.trunc(parsed.max_tokens) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 只从 URL 取主机（含端口），失败返回 null：审计里不落完整地址/查询串。 */
+function hostOf(url: string): string | null {
+  try {
+    return new URL(url).host || null;
+  } catch {
+    return null;
+  }
+}

@@ -3,8 +3,8 @@
  *
  * 真实部分：better-sqlite3 临时 dataRoot、真实 initDb/ensureTenant、真实工具注册表与统一 invoke、
  * 真实 startAgentRun，以及确定性 AgentModel（只替代模型决策；工具/SQLite/审计/事件全部真实）。
- * 隔离注册根：packages/backend/.smoke-registry-swarm-<run>/ 下用 junction 只暴露 tools 与 swarm 两个
- * 分片，避免把并行开发中的 src/extensions 拉进来；结束时先 unlink 链接再删目录。
+ * 隔离注册根：packages/backend/.smoke-registry-swarm-<run>/ 下用 junction 只暴露 tools/tools、
+ * tools/system 与 swarm 三个分片，避免把并行开发中的 src/extensions 拉进来；结束时先 unlink 链接再删目录。
  * junction 不可用时退化为“复制文件并重算相对 import”（副本仍指向真实 src 模块，db 仍是同一单例）。
  *
  * 运行：cd app && node --import tsx scripts/smoke-swarm.mjs
@@ -28,7 +28,12 @@ const A = `agent_swarm_parent_${RUN}`;
 const B = `agent_swarm_other_${RUN}`;
 const SWARM_TOOLS = ['swarm_spawn', 'swarm_status', 'swarm_wait', 'swarm_aggregate', 'swarm_cancel', 'swarm_list'];
 const D7 = 'http://json-schema.org/draft-07/schema#';
-const SHARDS = [['tools', path.join(SRC, 'tools/tools')], ['swarm', path.join(SRC, 'swarm')]];
+// tools/system 一起挂进来：成员只读模板里的 tool_search 在这个分片，不加载就看不到真实目录。
+const SHARDS = [
+  ['tools', path.join(SRC, 'tools/tools')],
+  ['system', path.join(SRC, 'tools/system')],
+  ['swarm', path.join(SRC, 'swarm')],
+];
 
 const moduleUrl = (relative) => pathToFileURL(path.join(SRC, relative)).href;
 const { initDb, closeDb, getDb } = await import(moduleUrl('data/db.ts'));
@@ -84,6 +89,10 @@ let activeCalls = 0;
 let maxActiveCalls = 0;
 let modelCalls = 0;
 const slowResponses = new Map();
+/** 已发出过一次工具调用的任务：第二回合回到正常文本，避免无限工具循环。 */
+const emittedToolCalls = new Set();
+/** 每个任务最近一次模型回合看到的工具清单（成员授权的真实投影）。 */
+const toolListsByTask = new Map();
 /** [hold] 任务的运行保持时间：让“在场成员 Agent 身份”类用例有稳定窗口，不靠碰运气。 */
 let holdUntil = 0;
 function holdFor(ms) { holdUntil = Date.now() + ms; }
@@ -101,6 +110,9 @@ const deterministicModel = {
       let payload = {};
       try { payload = JSON.parse(raw); } catch { payload = { task: raw }; }
       const task = String(payload.task ?? payload.input ?? raw);
+      // 成员 Agent 每一回合拿到的工具清单：直接取自 listGrantedTools → toChatTool 的真实入参，
+      // 因此「只读模板」断言看的是模型真正看到的目录，不是另查一次表。
+      toolListsByTask.set(task, (tools ?? []).map((tool) => String(tool?.function?.name ?? '')).sort());
       await sleep(60);
       if (task.includes('[hold]')) {
         // 真实地占住模型回合：运行保持 running，成员 Agent 保持未归档，供身份类断言使用。
@@ -119,18 +131,65 @@ const deterministicModel = {
               tool_calls: [{
                 id: `slow-call-${seen}`,
                 type: 'function',
-                // glob 是隔离注册根里真实注册的工具：agent-loop 会先写 agent_run_calls 再 invoke，
-                // 因此“取消后 agent_run_calls 为 0”是取消真的阻止了工具执行的硬证据。
-                // 成员 Agent 未获 glob 授权，所以未取消时该调用一定以 E_TOOL_NOT_GRANTED 结束（不碰文件系统）。
+                // write 是隔离注册根里真实注册的写类工具，且不在成员只读模板内：
+                // - 未取消时调用一定以 E_TOOL_NOT_GRANTED 结束（不会真的落盘），
+                // - 被取消的运行连 agent_run_calls 都留不下来。
+                // 两者合起来即「取消真的阻止了工具执行」的硬证据。
                 function: {
-                  name: 'glob',
-                  arguments: JSON.stringify({ pattern: '**/*.md', root: path.join(dataRoot, 'tenants', TENANT) }),
+                  name: 'write',
+                  arguments: JSON.stringify({
+                    path: path.join(dataRoot, 'tenants', TENANT, 'swarm-slow-should-not-exist.md'),
+                    content: '取消用例：该文件不应被写出',
+                  }),
                 },
               }],
             },
             usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 },
           };
         }
+      }
+      if (task.includes('[read-tool]') && !emittedToolCalls.has(task)) {
+        // 真实调用一次只读工具：glob 在成员只读模板内，根目录限定在本租户目录内。
+        emittedToolCalls.add(task);
+        return {
+          message: {
+            role: 'assistant',
+            content: null,
+            tool_calls: [{
+              id: `read-call-${emittedToolCalls.size}`,
+              type: 'function',
+              function: {
+                name: 'glob',
+                arguments: JSON.stringify({
+                  pattern: '**/*', root: path.join(dataRoot, 'tenants', TENANT), maxResults: 5,
+                }),
+              },
+            }],
+          },
+          usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 },
+        };
+      }
+      if (task.includes('[write-tool]') && !emittedToolCalls.has(task)) {
+        // 成员调用写类工具：必须在 invoke 的策略层被拒（E_TOOL_NOT_GRANTED），且不能让运行崩掉。
+        emittedToolCalls.add(task);
+        return {
+          message: {
+            role: 'assistant',
+            content: null,
+            tool_calls: [{
+              id: `write-call-${emittedToolCalls.size}`,
+              type: 'function',
+              function: {
+                name: 'write',
+                arguments: JSON.stringify({
+                  path: path.join(dataRoot, 'tenants', TENANT, 'swarm-member-should-not-write.md'),
+                  content: '成员不该写成功',
+                }),
+              },
+            }],
+          },
+          usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 },
+        };
       }
       return {
         message: { role: 'assistant', content: `已完成：${task}`, tool_calls: [] },
@@ -257,6 +316,14 @@ function memberRunRows(swarmId) {
   return sql().prepare(`
     SELECT * FROM agent_runs WHERE tenant_id = ? AND idempotency_key LIKE ? ORDER BY created_at ASC
   `).all(TENANT, `swarm:${swarmId}:%`);
+}
+
+/** 成员 Agent 的授权行（含 conditions，用于验证来源标记与撤销）。 */
+function memberGrantRows(agentId) {
+  return sql().prepare(`
+    SELECT tool_name, allowed, conditions FROM tool_grants
+    WHERE tenant_id = ? AND agent_id = ? ORDER BY tool_name ASC
+  `).all(TENANT, agentId);
 }
 
 function count(table, where, ...params) {
@@ -422,7 +489,7 @@ async function main() {
 
     // 对照组：这个慢 swarm 没被取消，模型发出的工具调用必须真的走到 invoke（留下 1 条 call 记录），
     // 这样“被取消的运行 0 条 call”才是有意义的证据。
-    assert.ok(getTool('glob'), 'glob 必须已在隔离注册根中注册');
+    assert.ok(getTool('write'), 'write 必须已在隔离注册根中注册');
     const finished = await good('swarm_wait', { swarm_id: state.slowSwarmId, wait_ms: 10_000 });
     assert.equal(finished.timed_out, false);
     assert.equal(finished.status, 'completed');
@@ -430,9 +497,12 @@ async function main() {
     const slowCalls = sql().prepare('SELECT tool_name, status, error FROM agent_run_calls WHERE run_id = ?')
       .all(slowRun.id);
     assert.equal(slowCalls.length, 1, '未取消的运行必须留下真实的工具调用记录');
-    assert.equal(slowCalls[0].tool_name, 'glob');
+    assert.equal(slowCalls[0].tool_name, 'write');
     assert.equal(slowCalls[0].status, 'failed');
     assert.match(String(slowCalls[0].error), /E_TOOL_NOT_GRANTED/);
+    // 写类工具被拒发生在副作用之前：目标文件不应存在。
+    assert.equal(fs.existsSync(path.join(dataRoot, 'tenants', TENANT, 'swarm-slow-should-not-exist.md')), false,
+      '未授权的 write 不得落盘');
   });
 
   await group('swarm_status 反映真实成员/任务状态并回写终态', async () => {
@@ -782,6 +852,128 @@ async function main() {
     assert.equal(count('agents', "tenant_id = ? AND role = 'swarm_member' AND archived_at IS NOT NULL", quotaTenant), 5,
       '5 个成员 Agent 行必须保留且已归档');
     assert.equal(count('swarms', "tenant_id = ? AND status = 'completed'", quotaTenant), 5);
+  });
+
+  /* ------------------------------------------------------------------ *
+   * Swarm 成员最小工具授权（A）
+   * 成员此前零授权 → 现在默认只授予只读模板，授权真实落进 tool_grants 并走统一 policy；
+   * 声明超集显式失败；终态归档只撤销本 swarm 自己授予的行。
+   * ------------------------------------------------------------------ */
+
+  await group('成员默认只读授权：真实落库、模型可见清单、一次真实调用成功', async () => {
+    const spawned = await good('swarm_spawn', oneMember('[read-tool] 读一次目录', 'reader', '最小授权用例'));
+    assert.deepEqual(spawned.member_tools, ['read', 'glob', 'grep', 'tool_search'],
+      `默认成员工具必须是只读模板：${JSON.stringify(spawned.member_tools)}`);
+    const member = spawned.members[0];
+    const rows = memberGrantRows(member.agent_id);
+    assert.deepEqual(rows.map((row) => row.tool_name), ['glob', 'grep', 'read', 'tool_search'],
+      `成员授权行必须只有只读模板：${JSON.stringify(rows.map((row) => row.tool_name))}`);
+    assert.ok(rows.every((row) => Number(row.allowed) === 1), '默认授权行必须 allowed=1');
+    for (const row of rows) {
+      const conditions = JSON.parse(row.conditions);
+      assert.equal(conditions.source, 'swarm', `授权来源必须标记 source=swarm：${row.conditions}`);
+      assert.equal(conditions.swarm_id, spawned.swarm_id, '授权行必须绑定该 swarm_id');
+    }
+
+    const waited = await good('swarm_wait', { swarm_id: spawned.swarm_id, wait_ms: 15_000 });
+    assert.equal(waited.timed_out, false);
+    assert.equal(waited.status, 'completed');
+    assert.match(String(waited.members[0].result), /^已完成：/);
+
+    // ①-a 模型真正看到的工具目录就是只读模板（取自 listGrantedTools → toChatTool 的入参）。
+    const seen = toolListsByTask.get('[read-tool] 读一次目录') ?? [];
+    assert.deepEqual(seen, ['glob', 'grep', 'read', 'tool_search'],
+      `成员模型可见工具必须恰好是只读模板：${JSON.stringify(seen)}`);
+
+    // ①-b 真的调用了一次（不是只查表）：agent_run_calls 成功 + trace 落库到成员自己的 session。
+    const calls = sql().prepare('SELECT tool_name, status, error FROM agent_run_calls WHERE run_id = ?').all(member.run_id);
+    assert.equal(calls.length, 1, `成员应真实发起 1 次工具调用：${JSON.stringify(calls)}`);
+    assert.equal(calls[0].tool_name, 'glob');
+    assert.equal(calls[0].status, 'succeeded', `只读工具应调用成功：${calls[0].error}`);
+    const trace = sql().prepare(`
+      SELECT tool, ok, agent_id FROM traces WHERE tenant_id = ? AND session_id = ? AND tool = 'glob'
+    `).get(TENANT, member.session_id);
+    assert.ok(trace, '成员的工具调用必须留下 invoke trace');
+    assert.equal(Number(trace.ok), 1);
+    assert.equal(trace.agent_id, member.agent_id, 'trace 必须归属成员 Agent');
+    state.grantMember = member;
+  });
+
+  await group('声明超集显式失败、只读子集可收紧，且被拒绝的 spawn 不留副作用', async () => {
+    const swarmsBefore = count('swarms', 'tenant_id = ?', TENANT);
+    const membersBefore = count('agents', "tenant_id = ? AND role = 'swarm_member'", TENANT);
+    const grantsBefore = count('tool_grants', 'tenant_id = ?', TENANT);
+    for (const memberTools of [['write'], ['read', 'pwsh'], ['cu'], ['read', 'nope_tool']]) {
+      const denied = await errorCode('swarm_spawn',
+        { ...oneMember(`超集声明 ${memberTools.join('-')}`, 'superset'), member_tools: memberTools },
+        'E_SWARM_TOOL_NOT_ALLOWED');
+      assert.match(String(denied.message), /只读/, `拒绝原因必须说明只读边界：${denied.message}`);
+    }
+    assert.equal(count('swarms', 'tenant_id = ?', TENANT), swarmsBefore, '被拒绝的 spawn 不得创建 swarm');
+    assert.equal(count('agents', "tenant_id = ? AND role = 'swarm_member'", TENANT), membersBefore,
+      '被拒绝的 spawn 不得创建成员 Agent');
+    assert.equal(count('tool_grants', 'tenant_id = ?', TENANT), grantsBefore, '被拒绝的 spawn 不得写授权行');
+
+    // 收紧：显式声明只读子集 → 成员只拿到子集，不会自动补齐其余只读工具。
+    const narrowed = await good('swarm_spawn', {
+      ...oneMember('[narrow] 只给 read 的成员', 'narrow', '收紧声明用例'), member_tools: ['read'],
+    });
+    assert.deepEqual(narrowed.member_tools, ['read']);
+    const rows = memberGrantRows(narrowed.members[0].agent_id);
+    assert.deepEqual(rows.map((row) => row.tool_name), ['read'], '收紧后不得出现未声明的只读工具');
+    const narrowedWait = await good('swarm_wait', { swarm_id: narrowed.swarm_id, wait_ms: 15_000 });
+    assert.equal(narrowedWait.status, 'completed');
+    assert.deepEqual(toolListsByTask.get('[narrow] 只给 read 的成员'), ['read'],
+      '模型可见工具必须跟随显式声明的子集');
+  });
+
+  await group('成员调用未授权工具返回 E_TOOL_NOT_GRANTED，不崩、不落盘', async () => {
+    const spawned = await good('swarm_spawn', oneMember('[write-tool] 试图写文件', 'writer', '未授权工具用例'));
+    const member = spawned.members[0];
+    const waited = await good('swarm_wait', { swarm_id: spawned.swarm_id, wait_ms: 15_000 });
+    assert.equal(waited.timed_out, false);
+    assert.equal(waited.status, 'completed', '未授权工具必须是被归类拒绝，而不是把运行打崩');
+    assert.match(String(waited.members[0].result), /^已完成：/, '拒绝后运行仍应正常收尾');
+    const calls = sql().prepare('SELECT tool_name, status, error FROM agent_run_calls WHERE run_id = ?').all(member.run_id);
+    assert.equal(calls.length, 1, JSON.stringify(calls));
+    assert.equal(calls[0].tool_name, 'write');
+    assert.equal(calls[0].status, 'failed');
+    assert.match(String(calls[0].error), /^E_TOOL_NOT_GRANTED/, `未授权工具的错误码：${calls[0].error}`);
+    assert.equal(fs.existsSync(path.join(dataRoot, 'tenants', TENANT, 'swarm-member-should-not-write.md')), false,
+      '被拒的 write 不得落盘');
+  });
+
+  await group('终态归档撤销本 swarm 授予的授权（只撤自己授予的），再调用被拒', async () => {
+    const member = state.grantMember;
+    const rows = memberGrantRows(member.agent_id);
+    assert.equal(rows.length, 4, '撤销后授权行保留（allowed=0），不删除证据');
+    assert.ok(rows.every((row) => Number(row.allowed) === 0),
+      `终态归档后本 swarm 授予的授权必须全部撤销：${JSON.stringify(rows.map((row) => [row.tool_name, row.allowed]))}`);
+    const archived = sql().prepare('SELECT archived_at FROM agents WHERE id = ? AND tenant_id = ?')
+      .get(member.agent_id, TENANT);
+    assert.ok(archived.archived_at, '撤销与归档同一步完成');
+
+    // 归档本身也是硬门；为了单独举证「授权被撤销」而不是「Agent 已归档」，
+    // 先把这一行还原成在场的 active（真实系统里对应“人工恢复同一 Agent”），再调用同一工具。
+    sql().prepare("UPDATE agents SET archived_at = NULL, status = 'active' WHERE id = ? AND tenant_id = ?")
+      .run(member.agent_id, TENANT);
+    try {
+      const denied = await invokeByName('glob', {
+        pattern: '**/*', root: path.join(dataRoot, 'tenants', TENANT), maxResults: 5,
+      }, agentCtx(member.agent_id, member.session_id));
+      assert.equal(denied.ok, false, '撤销后再调用必须被拒');
+      assert.equal(denied.error.code, 'E_TOOL_NOT_GRANTED', `拒绝码应为 E_TOOL_NOT_GRANTED：${JSON.stringify(denied.error)}`);
+
+      // 其它来源的 grant 不受影响：给父 Agent 手工授权的 swarm 工具仍在。
+      const parentGrants = sql().prepare(`
+        SELECT tool_name FROM tool_grants WHERE tenant_id = ? AND agent_id = ? AND allowed = 1
+      `).all(TENANT, A).map((row) => row.tool_name);
+      for (const tool of SWARM_TOOLS) assert.ok(parentGrants.includes(tool), `父 Agent 的授权不得被撤销：${tool}`);
+    } finally {
+      // 恢复归档态，保持“终态 swarm 的成员全部归档”这一全局不变量。
+      sql().prepare("UPDATE agents SET archived_at = ?, status = 'archived' WHERE id = ? AND tenant_id = ?")
+        .run(archived.archived_at, member.agent_id, TENANT);
+    }
   });
 
   await group('审计、平台事件与 invoke trace 真实落库', () => {

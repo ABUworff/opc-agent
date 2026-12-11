@@ -502,6 +502,76 @@ try {
   assert.equal(ghostSession.status, 404, JSON.stringify(ghostSession.body));
   ok('GET /api/platform/cu/status：无 session_id→400，跨租户/不存在 session→404');
 
+  /* ------------------------- 7b. 管理动作 trace ------------------------- */
+  section('管理动作 trace');
+
+  const managementTrace = (action, okFlag) => sqlite().prepare(`
+    SELECT tool, ok, latency_ms, session_id, input, error FROM traces
+    WHERE tenant_id = ? AND tool = ? AND ok = ? ORDER BY id DESC LIMIT 1
+  `).get(TENANT, action, okFlag);
+
+  // 起一次真实运行（管理动作里唯一有副作用、且此前完全没有 trace 的入口）。
+  const runStart = await req(`/api/platform/agents/runs${withTenant(TENANT)}`, {
+    method: 'POST',
+    body: {
+      agent_id: `agent_secretary_${TENANT}`,
+      input: { task: `管理动作 trace 用例 ${stamp}` },
+      session_id: ownerSessionId,
+    },
+  });
+  assert.equal(runStart.status, 202, JSON.stringify(runStart.body));
+  assert.equal(typeof runStart.body.run_id, 'string');
+  const runStartTrace = managementTrace('platform.agent_run.start', 1);
+  assert.ok(runStartTrace, '起运行必须留下管理动作 trace');
+  assert.equal(runStartTrace.session_id, ownerSessionId, 'trace 必须归属请求的会话');
+  assert.equal(runStartTrace.ok, 1);
+  assert.equal(typeof runStartTrace.latency_ms, 'number');
+  assert.match(String(runStartTrace.input), /"agent_id"/, `trace.input 应记录目标 Agent：${runStartTrace.input}`);
+  assert.doesNotMatch(String(runStartTrace.input), /管理动作 trace 用例/,
+    `trace.input 不得记录任务正文：${runStartTrace.input}`);
+  ok('POST /api/platform/agents/runs 成功并留下 ok 管理动作 trace（正文未入 trace）');
+
+  const runStartDenied = await req(`/api/platform/agents/runs${withTenant(TENANT)}`, {
+    method: 'POST',
+    body: { agent_id: `agent_missing_${stamp}`, input: { task: '不存在的 Agent' }, session_id: ownerSessionId },
+  });
+  assert.equal(runStartDenied.status, 404, JSON.stringify(runStartDenied.body));
+  assert.equal(runStartDenied.body.error.code, 'E_AGENT_NOT_FOUND');
+  const deniedTrace = managementTrace('platform.agent_run.start', 0);
+  assert.ok(deniedTrace, '失败的管理动作同样必须留 trace（否则无法按会话回看失败时序）');
+  assert.match(String(deniedTrace.error), /^E_AGENT_NOT_FOUND/, `失败 trace 必须带归类错误码：${deniedTrace.error}`);
+  ok('起运行失败也留 ok=false 管理动作 trace（error 为归类错误码）');
+
+  const permissionTrace = managementTrace('platform.cu.permission', 1);
+  assert.ok(permissionTrace, '缺少管理动作 trace：platform.cu.permission');
+  assert.equal(permissionTrace.session_id, ownerSessionId, '权限变更的 trace 必须归属被改的会话');
+  assert.equal(typeof permissionTrace.latency_ms, 'number');
+  assert.match(String(permissionTrace.input), /"permission":"manual"/, `权限 trace 应记录新权限：${permissionTrace.input}`);
+  assert.doesNotMatch(String(permissionTrace.input), /冒烟：/, `trace.input 不得带理由原文：${permissionTrace.input}`);
+
+  // 全局急停没有会话：trace 按既定约定落 bootstrap（与 session_create 一致），scope 记 global。
+  const globalEstopTrace = managementTrace('platform.cu.estop', 1);
+  assert.ok(globalEstopTrace, '缺少管理动作 trace：platform.cu.estop');
+  assert.equal(globalEstopTrace.session_id, 'bootstrap', '全局急停没有归属会话，trace 落 bootstrap');
+  assert.equal(typeof globalEstopTrace.latency_ms, 'number');
+  assert.match(String(globalEstopTrace.input), /"scope":"global"/, `急停 trace 应记录作用域：${globalEstopTrace.input}`);
+  assert.doesNotMatch(String(globalEstopTrace.input), /冒烟：/, `trace.input 不得带理由原文：${globalEstopTrace.input}`);
+
+  // 会话级急停：同一动作带 session_id 时 trace 必须挂到该会话，证明归属解析真实生效。
+  const sessionEstop = await req(`/api/platform/cu/estop${withTenant(TENANT)}`, {
+    method: 'POST',
+    body: { stopped: false, session_id: ownerSessionId, reason: '冒烟：会话级恢复' },
+  });
+  assert.equal(sessionEstop.status, 200, JSON.stringify(sessionEstop.body));
+  assert.equal(sessionEstop.body.stopped, false);
+  const sessionEstopTrace = sqlite().prepare(`
+    SELECT tool, session_id, input FROM traces
+    WHERE tenant_id = ? AND tool = 'platform.cu.estop' AND session_id = ? ORDER BY id DESC LIMIT 1
+  `).get(TENANT, ownerSessionId);
+  assert.ok(sessionEstopTrace, '会话级急停的 trace 必须归属该会话');
+  assert.match(String(sessionEstopTrace.input), /"scope":"session"/, `会话级急停应记 scope=session：${sessionEstopTrace.input}`);
+  ok('CU permission / estop 各留一条管理动作 trace（会话归属、含 latency、无理由原文）');
+
   /* ------------------------- 8. 安全与错误映射 ------------------------- */
   section('security');
 
