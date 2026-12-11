@@ -591,7 +591,7 @@ try {
   try { fs.writeFileSync(resultFile, JSON.stringify(result, null, 2)); } catch {}
   try { fs.writeFileSync(releaseResultFile, JSON.stringify(result, null, 2)); } catch {}
   console.error(`[verify-exe] 失败：${err.stack ?? err.message}`);
-  console.error(`[verify-exe] 现场保留：${verificationRoot}`);
+  console.error(`[verify-exe] 临时目录随本轮结束清理（失败结果见 ${releaseResultFile}）`);
   console.error(`[verify-exe] 最近后端日志：\n${currentLog.slice(-12_000)}`);
   process.exitCode = 1;
 } finally {
@@ -603,4 +603,7 @@ try {
     result.native_addon_files ||= [];
     fs.writeFileSync(resultFile, JSON.stringify(result, null, 2));
   } catch {}
+  // 结果已写盘且已复制到 release/opc-agent-backend.verify.json，此时再清临时目录（约 180 MB）。
+  // 必须在 stopBackend() 与其后所有写盘完成之后：否则会删掉刚写的结果或让 release 副本复制失败。
+  try { fs.rmSync(verificationRoot, { recursive: true, force: true }); } catch { /* 临时目录清理由 OS 兜底 */ }
 }

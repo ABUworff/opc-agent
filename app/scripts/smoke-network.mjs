@@ -148,4 +148,5 @@ try {
   try { (await import(toUrl('packages/backend/src/network/safety.ts'))).setDnsLookupResolver(null); } catch { /* 忽略 */ }
   await new Promise((resolve) => server.close(resolve));
   closeDb();
+  try { fs.rmSync(dataRoot, { recursive: true, force: true }); } catch { /* 临时目录清理由 OS 兜底 */ }
 }
