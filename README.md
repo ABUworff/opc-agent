@@ -115,6 +115,7 @@ npm run dev
 
 ## 文档
 
+- [`docs/known-issues.md`](docs/known-issues.md) — 已确认缺陷、未闭环限制与踩过的坑（含修复记录）
 - [`app/docs/api-contract.md`](app/docs/api-contract.md) — 平台 API 契约（写接口、错误码、分页）
 - [`app/docs/demo-seed.md`](app/docs/demo-seed.md) — demo 数据灌入：起隔离后端、灌数据、清理、自检与截图建议
 - [`app/docs/model-integration.md`](app/docs/model-integration.md) — 接入真实 OpenAI 兼容模型，以及未配置时的降级行为

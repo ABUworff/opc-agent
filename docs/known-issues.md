@@ -1,0 +1,62 @@
+# 已知问题
+
+> 记录本项目**已确认的缺陷、未闭环的限制和踩过的坑**。按状态分三类：
+> **已修复** / **未解决** / **刻意不做**。
+> 最后更新：2026-12-11（v0.3.1 发布后）。
+
+反馈方式：开 Issue 并贴上现象（哪个窗口、点了什么、报什么错）。
+
+---
+
+## 一、未解决（会影响使用，但已有替代路径或披露）
+
+| # | 问题 | 影响 | 现状 / 计划 |
+|---|---|---|---|
+| U1 | **主窗消息页主体是空态**，真实内容只在右上 420px「真实工作区」面板 | 首屏看起来像没做完，客户第一印象差 | v0.4 第一批正在做：接 `/api/sessions`、`/api/artifacts`、`/api/reviews`，三态区分 |
+| U2 | **设置页仍有原型控件**：技能与插件、记忆系统、代理与更新等未接后端 | 界面标注「未接后端 / 示例数据」，容易被误认为已完成 | 分批接；模型服务商已接真实后端（v0.3.0 起） |
+| U3 | **`.ps1` 项目脚本通道未验收** | 只有 node 通道被真实验证；`.ps1` 在本机无法执行（无 pwsh，5.1 默认 Restricted） | v0.4 做 5.1 回落；口径：不隐式加 `-ExecutionPolicy Bypass`，检测到 Restricted 返回 `E_PWSH_POLICY_RESTRICTED` + 显式开关 |
+| U4 | **整轮冒烟串跑偶发启动失败** | `smoke-t9` / `smoke-review` 在整轮串跑时偶发 `startBackend` 超时，单跑必过 | 根因已定位：`freePort()` 探口-关闭与系统动态端口池争用（1024–15000），端口被出站连接当源端口占走后 `listen` 仍成功（SO_REUSEADDR）但连接到不了新监听。修法：从动态范围之外取口并在 spawn 前紧邻校验，或换口重试一次；排在 v0.4 |
+| U5 | **未签名** | 双击安装包触发 SmartScreen | 靠 sha256 + README 披露；是否买证书待定 |
+| U6 | **发布产物不可逐字节复现** | 同一源码重建 sha 不同（pkg SEA 特性） | 发布纪律：构建一次→验证→打包→不再重建；sha 只用于校验下载完整性 |
+| U7 | **未在干净无 Node 的 Windows 上实测** | 安装/升级/卸载、无 Node 环境未验证 | 待做（需要一台干净 VM） |
+| U8 | **主窗消息页之外，部分 tab 演示数据不满** | Swarm 小队 0、技能 0、任务阻塞列 0、审批仅 1 条 | seed 缺口已列清单，v0.4 补；不影响功能，只是演示不饱满 |
+| U9 | **CU 真桌面默认关闭** | 未开 `native` feature 时为内存假桌面 | 真实桌面操作未验收，属 v0.4+ |
+
+## 二、已修复（本轮及之前，留档避免重犯）
+
+| # | 问题 | 根因 | 修复 |
+|---|---|---|---|
+| F1 | **心跳 claim 从未生效** | `parseClaim` 用 `indexOf(':')` 切 `E_HEARTBEAT_RUNNING:<ISO>:<token>`，ISO 自带冒号 → 解析恒 null | 改 `lastIndexOf`；连带修启动崩溃循环（next_run_at 推后）、trigger 超时、busy 分支可观测 |
+| F2 | **Swarm 成员被过早归档** | 归档判据只看 swarm 聚合状态，不看成员 run 是否终态 | 改为「不存在未终态 run 才归档」+ 新增 `E_RUN_AGENT_ARCHIVED`；归档时同步 status |
+| F3 | **模型超时只 reject 未 abort** | 底层请求继续跑、undici Agent 未释放 | per-request dispatcher + `finally` destroy，四条路径（成功/失败/超时/取消）都释放 |
+| F4 | **CU 截图免审批** | 把 screenshot 当只读 op | 进审批门，与 click/type 同策略；readonly 下即批准也拒绝 |
+| F5 | **非法 pwsh 声明先建审批** | 先判断是否需要审批，再做纯校验 | `preValidateInput` 钩子，非法零审批；执行层校验保留 |
+| F6 | **命令缺失被伪装成执行失败** | Windows 裸命令名兜底走 cmd.exe，返回 `ok=true` + exitCode 1 | 只认 `ENOENT` + `resolveOnPath` 真实文件判断，抛 `E_COMMAND_NOT_FOUND` |
+| F7 | **设置窗所有确认弹窗打不开** | `openModal` 访问不存在的 `#scrim`，抛异常后 `modal.hidden=false` 永不执行 | 补 `#scrim` 元素 + `requireEl` fail-loud；回归断言确认回调恰好一次 |
+| F8 | **无桥接时静态打开设置页递归爆栈** | `ensureLoaded → loadStatus → rerender` 循环 | `hasBridge` 不存在时直接 return |
+| F9 | **版本号写死 0.2.0** | 后端 `VERSION` 常量未随 package.json | 构建时注入（esbuild define），打包态零文件读；verify 断言 health.version === package.json |
+| F10 | **CI 从不构建 shared/dist** | 只跑 typecheck + smoke | CI 加 `build -w @opc-agent/shared`；CONTRIBUTING 记「切 commit 后先重建 dist，否则一堆 E_SCHEMA_INVALID」 |
+| F11 | **临时目录泄漏** | 6 个 smoke/verify 脚本只 closeDb 不删 temp；verify 失败现场也被删 | 补清理；失败时保留 `verificationRoot` 作为排查证据；实测清空后跑 5 套脚本零残留 |
+| F12 | **公开仓历史含内部文档与用户名** | 只从 HEAD 移除，历史仍在 | filter-repo 删 16 份文档 + 脱敏用户名与路径，force push；tag 重写 |
+| F13 | **渲染层与 smoke 里的本机绝对路径** | 原型数据写死 `E:/opc-agent/...` | 改为平台无关占位；asar 内 0 命中 |
+| F14 | **office-floor.jpg 是 AI 生成图** | MiniMax 生成、EXIF 带 AIGC 标识、再分发权未核实 | v0.3.1 删除 5 份 jpg，换自绘 SVG；界面 AI 文案清除、构建守卫改 svg |
+
+## 三、刻意不做（有理由，不是遗漏）
+
+| # | 项 | 理由 |
+|---|---|---|
+| N1 | 跨机器/跨用户的密钥导出 | DPAPI 迁移要么要求用户自管明文，要么引入口令派生，两条都扩大攻击面；换机重填一次即可 |
+| N2 | 阻断期完全禁止测试连接 | 预算耗尽常见原因是单价填错或 Key 失效；全锁会逼用户瞎猜。改为窄口子：仅测试连接、max_tokens ≤16、固定文本、每次写审计 |
+| N3 | 隐式 `-ExecutionPolicy Bypass` | 产品不应偷偷绕过系统安全策略；改显式开关 + 审计 |
+| N4 | 用 stderr 文案判断"命令不存在" | 中文 Windows 代码页 936 下 GBK 字节按 UTF-8 匹配不到真缺失，反而命中脚本自己打印的句子——只有误报没有正报 |
+| N5 | 主窗消息页阻塞 v0.3.0 发布 | 预览版可用沟通/审批/任务/校验四张图说明产品，诚实披露比硬凑首屏更好 |
+
+## 四、踩过的工程坑（给后来的人）
+
+1. **`git branch -d` 的合并校验基准是当前 HEAD，不是 master**。删分支前用 `git rev-list --count master..<branch>`；处理 cherry-pick/rebase 过的分支先用 `git patch-id` 比对内容。
+2. **`git merge-tree` 只证明文本不冲突，不证明合并后门禁还过**。拆分测试套件时，套件数字不变但覆盖可能悄悄变少。
+3. **shared/dist 陈旧会造成"功能没实现"的假象**：`E_SCHEMA_INVALID` 一大片，实际是没重建。
+4. **清理要有边界**：判断标准不是"这个文件有没有用"，而是"删掉后还能不能复现同一个问题"——失败现场必须保留。
+5. **junction 目录不能递归删**：`Remove-Item -Recurse` 打在 junction 上删的是目标目录内容；量体积只量真实路径，删除只写真实路径。
+6. **直接跑 forge CLI 会绕过 npm 注入的 mirror**：`ELECTRON_CACHE` 不生效，`@electron/get` 读 `%LOCALAPPDATA%\electron`；需临时设 `npm_config_electron_mirror`。
+7. **不要把工作区建在主工作区**：worker 用 `--worktree new-child`；主工作区只用于合并与门禁。
