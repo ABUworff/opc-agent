@@ -435,7 +435,6 @@ input:focus,select:focus{outline:none}
 .is-unwired .row-title{display:inline}
 .is-unwired .row-label>.unwired-pill{margin-left:8px;vertical-align:2px}
 .is-unwired .row-ctl{opacity:.55}
-.unwired-fact{display:inline-flex;align-items:center;margin-left:8px;font-size:11px;color:var(--warn);border-bottom:1px dotted currentColor;vertical-align:2px;cursor:help}
 
 /* 区块级：整块数据都是原型示例 */
 .block-unwired{width:100%}
@@ -453,8 +452,8 @@ input:focus,select:focus{outline:none}
 .panel.has-unwired>.row:last-child{border-bottom-left-radius:var(--r-m);border-bottom-right-radius:var(--r-m)}
 
 /* 说明浮层：纯 CSS（::after + content:attr(data-tip)），不引浮层组件 */
-.unwired-pill,.unwired-fact{position:relative}
-.unwired-pill::after,.unwired-fact::after{
+.unwired-pill{position:relative}
+.unwired-pill::after{
   content:attr(data-tip);position:absolute;left:0;top:calc(100% + 8px);z-index:30;
   width:max-content;max-width:320px;padding:8px 10px;border-radius:var(--r-s);
   border:1px solid var(--line-strong);background:var(--raised);color:var(--ink);
@@ -464,8 +463,6 @@ input:focus,select:focus{outline:none}
 }
 .is-unwired:hover .unwired-pill::after,
 .is-unwired:focus-within .unwired-pill::after,
-.is-unwired:hover .unwired-fact::after,
-.is-unwired:focus-within .unwired-fact::after,
 .block-unwired:hover .unwired-pill::after,
 .block-unwired:focus-within .unwired-pill::after,
 .page-banner:hover .unwired-pill::after{opacity:1;visibility:visible}

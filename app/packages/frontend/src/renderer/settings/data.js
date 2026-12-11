@@ -285,7 +285,7 @@ window.OPC = {
         ] },
         { t: "权限与沙箱", tab: "sb", rows: [
           { t: "checks", id: "sbFs", label: "可访问的文件目录", desc: "插件能读写的路径", v: ["data"], options: [["data", "数据目录"], ["plugins", "插件目录"], ["project", "项目目录"]] },
-          { t: "checks", id: "sbNet", label: "可访问的网络域名", desc: "插件可以发出的请求目标", v: ["api"], options: [["api", "api.deepseek.com"], ["doc", "文档站"], ["any", "任意域名"]] },
+          { t: "checks", id: "sbNet", label: "可访问的网络域名", desc: "插件可以发出的请求目标", v: ["api"], options: [["api", "示例域名（未接后端）"], ["doc", "文档站（示例）"], ["any", "任意域名（示例）"]] },
           { t: "switch", id: "sbCmd", label: "允许执行命令", desc: "默认关闭", v: false },
           { t: "info", id: "sbShow", label: "插件工具出现在工具清单", desc: "开启后插件提供的工具可被员工调用", v: "是" }
         ] }
@@ -424,8 +424,8 @@ window.OPC = {
       ],
       sections: [
         { t: "密钥存储", tab: "key", rows: [
-          { t: "info", id: "keyStatus", label: "存储状态", desc: "密钥只保存在 Windows 用户级安全存储", v: "已安全存储（Windows 凭据 · DPAPI）· 最后更新 2 天前" },
-          { t: "action", id: "rotateKey", label: "轮换主密钥", desc: "重新加密所有已保存的密钥", btn: "轮换", kind: "danger", danger: "轮换期间模型调用会短暂失败" }
+          { t: "info", id: "keyStatus", label: "存储状态", desc: "密钥存储方案尚未确定，接后端后这里显示真实状态", v: "存储方式待定" },
+          { t: "action", id: "rotateKey", label: "轮换主密钥", desc: "接后端后可用", btn: "轮换", kind: "danger", danger: "轮换期间模型调用会短暂失败" }
         ] },
         { t: "备份", tab: "key", rows: [
           { t: "path", id: "backupDir", label: "备份目录", desc: "备份包落盘位置", v: "./app/backups", actions: ["打开目录", "更改目录"] },
@@ -439,7 +439,7 @@ window.OPC = {
           { t: "action", id: "wipeAll", label: "清除全部本地数据", desc: "会话、记忆、产物、密钥全部删除", btn: "清除全部数据", kind: "danger", danger: "本机所有 opc-agent 数据都会被删除且不可恢复" }
         ] },
         { t: "内容外发", tab: "audit", rows: [
-          { t: "info", id: "egressWho", label: "会收到内容的服务商", desc: "只有这里列出的端点会收到真实内容", v: "api.deepseek.com（已确认）· api.mycorp.com（待确认）" },
+          { t: "info", id: "egressWho", label: "会收到内容的服务商", desc: "接后端后，这里列出真正会收到内容的端点", v: "尚未接后端，外发端点未确认" },
           { t: "switch", id: "egressLog", label: "记录外发日志", desc: "每次外发写入可审计的 trace", v: true },
           { t: "custom", kind: "egressLog" }
         ] },
@@ -449,9 +449,9 @@ window.OPC = {
           { t: "action", id: "exportAudit", label: "导出审计日志", desc: "导出为 JSON 便于归档", btn: "导出审计", kind: "noop" }
         ] },
         { t: "本地接口安全", tab: "api", rows: [
-          { t: "info", id: "loopback", label: "监听范围", desc: "本地接口只对本机开放", v: "127.0.0.1:4317（仅回环）" },
-          { t: "info", id: "origin", label: "Origin 校验", desc: "拒绝非本机页面的请求", v: "已启用" },
-          { t: "info", id: "tokenState", label: "一次性 token", desc: "供前端窗口调用本地接口", v: "已签发 · 有效期 10 分钟" }
+          { t: "info", id: "loopback", label: "监听范围", desc: "本地接口只对本机开放", v: "待接后端核实" },
+          { t: "info", id: "origin", label: "Origin 校验", desc: "拒绝非本机页面的请求", v: "待接后端核实" },
+          { t: "info", id: "tokenState", label: "一次性 token", desc: "供前端窗口调用本地接口", v: "待接后端核实" }
         ] }
       ]
     },
@@ -511,9 +511,10 @@ window.OPC = {
     { title: "交付链路稳定运行", criteria: "连续 7 天无人工打回", bound: "秘书 · 派活", progress: "5 / 7" }
   ],
   providers: [
-    { id: "p1", name: "DeepSeek", type: "DeepSeek", host: "api.deepseek.com", desc: "DeepSeek 官方 API · chat 与 reasoner 两档模型", models: 2, enabled: true, state: "已启用", baseUrl: "https://api.deepseek.com/v1", model: "deepseek-chat", keyMask: "••••••••8f3a", keyTail: "8f3a", egress: true, storage: "已安全存储（Windows 凭据 · DPAPI）", budget: 12.4, calls: 328, latency: 812 },
-    { id: "p2", name: "自建中转", type: "OpenAI 兼容", host: "api.mycorp.com", desc: "自建中转网关 · 支持全部 OpenAI 兼容模型", models: 5, enabled: false, state: "未启用", baseUrl: "https://api.mycorp.com/v1", model: "gpt-4o-mini", keyMask: "••••••••2d77", keyTail: "2d77", egress: true, storage: "原型示例 · 不写入后端", budget: 3.1, calls: 41, latency: 0 },
-    { id: "p3", name: "备用 · 通义", type: "OpenAI 兼容", host: "dashscope.aliyuncs.com", desc: "备用通道 · 主通道故障时自动接管", models: 3, enabled: false, state: "未启用", baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen-plus", keyMask: "••••••••91aa", keyTail: "91aa", egress: true, storage: "已安全存储（Windows 凭据 · DPAPI）", budget: 0.8, calls: 12, latency: 0 },
+
+    { id: "p1", name: "DeepSeek", type: "DeepSeek", host: "api.deepseek.com", desc: "DeepSeek 官方 API · chat 与 reasoner 两档模型", models: 2, enabled: true, state: "已启用", baseUrl: "https://api.deepseek.com/v1", model: "deepseek-chat", keyMask: "••••••••8f3a", keyTail: "8f3a", egress: true, storage: "以顶部实时状态为准", budget: 12.4, calls: 328, latency: 812 },
+    { id: "p2", name: "自建中转", type: "OpenAI 兼容", host: "api.mycorp.com", desc: "自建中转网关 · 支持全部 OpenAI 兼容模型", models: 5, enabled: false, state: "未启用", baseUrl: "https://api.mycorp.com/v1", model: "gpt-4o-mini", keyMask: "••••••••2d77", keyTail: "2d77", egress: true, storage: "以顶部实时状态为准", budget: 3.1, calls: 41, latency: 0 },
+    { id: "p3", name: "备用 · 通义", type: "OpenAI 兼容", host: "dashscope.aliyuncs.com", desc: "备用通道 · 主通道故障时自动接管", models: 3, enabled: false, state: "未启用", baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen-plus", keyMask: "••••••••91aa", keyTail: "91aa", egress: true, storage: "以顶部实时状态为准", budget: 0.8, calls: 12, latency: 0 },
     { id: "p4", name: "OpenAI", type: "OpenAI 兼容", host: "api.openai.com", desc: "OpenAI 的 GPT 系列模型", models: 6, enabled: false, state: "未启用", baseUrl: "https://api.openai.com/v1", model: "gpt-4o", keyMask: "", keyTail: "", egress: true, storage: "未配置密钥", budget: 0, calls: 0, latency: 0 }
   ],
   usage: [

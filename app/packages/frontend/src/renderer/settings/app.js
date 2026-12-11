@@ -485,39 +485,14 @@
      数据目录显示后端 health() 返回的真实落盘位置。其余都是原型示例数据。 */
   var WIRED_PATHS = { "ui.theme": 1, "ui.zoom": 1, "general.dataDir": 1 };
   var UNWIRED_TIP = "这一项还没接后端：现在显示的是原型示例数据，改动只在本机生效，不会保存到服务端。";
-  /* 看起来像「已验证结论」的示例数据：tooltip 里单独点名，避免被当成真实状态 */
-  var FACT_TIP = {
-    "security.keyStatus": "密钥存储方案尚未确定，此处为原型示例。",
-    "security.egressWho": "外发端点尚未确认，此处为原型示例。",
-    "skills.sbNet": "沙箱域名白名单未接后端，此处为原型示例。",
-    "security.loopback": "接口安全状态未接后端，此处为原型示例。",
-    "security.origin": "接口安全状态未接后端，此处为原型示例。",
-    "security.tokenState": "接口安全状态未接后端，此处为原型示例。"
-  };
   function isWired(path) { return WIRED_PATHS[path] === 1; }
-  function factTip(path) {
-    if (FACT_TIP[path]) return FACT_TIP[path];
-    if (/\.store$/.test(path)) return "密钥存储方案尚未确定，此处为原型示例。";
-    return "";
-  }
-  function tipFor(path) { return UNWIRED_TIP + (factTip(path) || ""); }
   /* 胶囊：文字「未接后端」必须可见，颜色只做辅助 */
-  function unwiredPill(path) {
+  function unwiredPill() {
     var p = h("span", "pill warn unwired-pill", "未接后端");
-    p.setAttribute("data-tip", path ? tipFor(path) : UNWIRED_TIP);
-    p.title = path ? tipFor(path) : UNWIRED_TIP;
+    p.setAttribute("data-tip", UNWIRED_TIP);
+    p.title = UNWIRED_TIP;
     p.addEventListener("click", function (e) { e.stopPropagation(); });
     return p;
-  }
-  /* 断言安全事实的假数据：在胶囊旁补一句「示例数据，非真实状态」 */
-  function factNote(path) {
-    var f = factTip(path);
-    if (!f) return null;
-    var n = h("span", "unwired-fact", "示例数据，非真实状态");
-    n.setAttribute("data-tip", tipFor(path));
-    n.title = tipFor(path);
-    n.addEventListener("click", function (e) { e.stopPropagation(); });
-    return n;
   }
   /* 原型要继续可操作、键盘要继续可达：只声明 aria-disabled，不加 disabled */
   function markAriaDisabled(scope) {
@@ -540,11 +515,7 @@
     var label = h("div", "row-label");
     var title = h("span", "row-title", row.label);
     label.appendChild(title);
-    if (unwired) {
-      label.appendChild(unwiredPill(path));
-      var fnote = factNote(path);
-      if (fnote) label.appendChild(fnote);
-    }
+    if (unwired) label.appendChild(unwiredPill());
     if (row.desc) label.appendChild(h("span", "row-desc", row.desc));
     main.appendChild(label);
     var ctl = h("div", "row-ctl");
@@ -696,7 +667,7 @@
   }
   function pageBanner() {
     var b = h("div", "page-banner");
-    b.appendChild(unwiredPill(null));
+    b.appendChild(unwiredPill());
     var txt = h("div", "pb-txt");
     txt.appendChild(h("span", null, UNWIRED_TIP));
     txt.appendChild(h("span", "pb-sub", "原型示例数据，改动只在本机生效"));
@@ -868,9 +839,9 @@
         row.mask = "••••••••" + tail;
         setVal(path, row.mask);
         clearNote(path);
-        showNote(path, "已安全存储（Windows 凭据 · DPAPI）· 末四位 " + tail, "ok");
+        showNote(path, "已记录新的 Key · 末四位 " + tail + " · 存储方式待定", "ok");
         setStatus("saved");
-        toast("API Key 已保存 · 末四位 " + tail, "ok");
+        toast("API Key 已替换 · 末四位 " + tail, "ok");
         renderPage();
       }
       return true;
@@ -1133,7 +1104,7 @@
     /* 区块级标注：整块数据都是原型示例，顶部一行胶囊 + 说明 */
     var box = h("div", "block-unwired");
     var bar = h("div", "block-bar");
-    bar.appendChild(unwiredPill(null));
+    bar.appendChild(unwiredPill());
     bar.appendChild(h("span", "bb-txt", UNWIRED_TIP));
     box.appendChild(bar);
     box.appendChild(content);
@@ -1474,7 +1445,7 @@
           desc: "自定义服务商 · " + (modelInp.value || "未指定模型"), models: 1, enabled: false, state: "未启用",
           baseUrl: urlInp.value || "", model: modelInp.value || "",
           keyMask: keyInp.value ? "••••••••" + keyInp.value.slice(-4) : "", keyTail: "",
-          egress: true, storage: keyInp.value ? "已安全存储（Windows 凭据 · DPAPI）" : "未配置密钥",
+          egress: true, storage: keyInp.value ? "以顶部实时状态为准" : "未配置密钥",
           budget: 0, calls: 0, latency: 0
         });
         S.prov = id;
@@ -1584,10 +1555,6 @@
       var main = h("div", "row-main");
       var lab = h("div", "row-label");
       lab.appendChild(h("span", "row-title", row.label));
-      if (/\.store$/.test(row.id)) {
-        var storeNote = factNote(path);
-        if (storeNote) lab.appendChild(storeNote);
-      }
       if (row.desc) lab.appendChild(h("span", "row-desc", row.desc));
       main.appendChild(lab);
       var ctl = h("div", "row-ctl");
