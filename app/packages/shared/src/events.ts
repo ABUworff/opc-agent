@@ -1,6 +1,6 @@
 /**
  * T2 事件协议（方案 v2.1 §3/§4）
- * 设计来源：E:/jelly/harness/schema/event_envelope.json 的「seq 严格递增 + actor 来源」模式，
+ * 设计来源：早期另一套 agent harness 的 event_envelope schema 的「seq 严格递增 + actor 来源」模式，
  * 但按本项目硬约束精简：只有 session_id 一个显式 id，其他实体不分配 id，
  * 因果链靠 session→shard→tool 的 trace 三件套定位（HANDOFF §4）。
  */
