@@ -27,7 +27,7 @@ function launch(name, cmd, args, cwd, extraEnv = {}) {
   const child = spawn(cmd, args, {
     cwd,
     stdio: 'inherit',
-    // 不经过 shell：两端都是 node 可执行文件，而本机 node 路径含空格（local node install），
+    // 不经过 shell：两端都是 node 可执行文件，而本机 node 安装路径可能含空格，
     // shell 拼接命令会让路径被空格截断。
     env,
   });
