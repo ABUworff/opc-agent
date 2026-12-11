@@ -25,6 +25,8 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const appRoot = path.resolve(here, '..');
 const node = process.execPath;
 const API_KEY = 'sk-t9-secret-value-must-never-leak-1234567890';
+/** 版本号唯一来源：源码态启动的后端 health 也必须等于 app/package.json 的 version。 */
+const APP_VERSION = JSON.parse(fs.readFileSync(path.join(appRoot, 'package.json'), 'utf8')).version;
 
 let passed = 0;
 function ok(label) { passed++; console.log(`  ✓ ${label}`); }
@@ -58,7 +60,14 @@ async function waitHealth(base, child, logRef, timeoutMs = 60_000) {
     if (child.exitCode !== null) throw new Error(`后端提前退出：\n${logRef.text.slice(-4000)}`);
     try {
       const r = await fetch(`${base}/api/health`, { signal: AbortSignal.timeout(1000) });
-      if (r.status === 200) return;
+      if (r.status === 200) {
+        // 版本漂移会直接让 /api/health 与安装包对不上：这里当场断言，不给“看起来正常”留空间。
+        const body = await r.json();
+        if (body.version !== APP_VERSION) {
+          throw new Error(`health.version=${body.version} 与 app/package.json=${APP_VERSION} 不一致`);
+        }
+        return;
+      }
     } catch { /* 继续等 */ }
     await new Promise((r) => setTimeout(r, 300));
   }

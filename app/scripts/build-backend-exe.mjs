@@ -21,6 +21,7 @@ const outputExe = path.join(releaseRoot, 'opc-agent-backend.exe');
 // undici 8.14.1（真实模型 HTTP 客户端）要求 Node >= 22.19，故打包基线提升到 22.23.5。
 const target = 'node22.23.5-win-x64';
 const node = process.execPath;
+const appVersion = readAppVersion();
 
 function run(args, options = {}) {
   const pretty = [path.basename(node), ...args].join(' ');
@@ -57,6 +58,15 @@ function readPackageVersion(name) {
   return JSON.parse(fs.readFileSync(file, 'utf8')).version;
 }
 
+/** 版本号单一事实源：app/package.json。构建时注入后端，避免 exe 里的版本与安装包漂移。 */
+function readAppVersion() {
+  const pkg = JSON.parse(fs.readFileSync(path.join(appRoot, 'package.json'), 'utf8'));
+  if (!pkg.version || typeof pkg.version !== 'string') {
+    throw new Error('app/package.json 缺少 version，拒绝在没有版本号的情况下打包');
+  }
+  return pkg.version.trim();
+}
+
 // 固定构建基线，避免 npm install 意外升级后报告与实物不一致。
 const expectedVersions = new Map([
   ['esbuild', '0.28.2'],
@@ -70,6 +80,7 @@ for (const [name, expected] of expectedVersions) {
   }
 }
 
+console.log(`[build-backend-exe] 版本号（来自 app/package.json）= ${appVersion}`);
 console.log('[build-backend-exe] 1/4 重新编译 shared 与 backend（包含最新源码修改）');
 run([path.join(appRoot, 'node_modules/typescript/bin/tsc'), '-p', 'packages/shared/tsconfig.json']);
 run([path.join(appRoot, 'node_modules/typescript/bin/tsc'), '-p', 'packages/backend/tsconfig.json']);
@@ -119,8 +130,18 @@ await esbuild.build({
   // 内联进 ESM bundle 会在 pkg 快照中抛 "Dynamic require of node:assert is not supported"，
   // 因此一并 external，作为 pkg 快照内的独立包加载。
   external: ['better-sqlite3', 'undici'],
+  // 版本号唯一来源：把 app/package.json 的 version 注入成字面量，
+  // 后端运行期不再读文件（SEA 快照里也没有 app/package.json），也就不会与安装包漂移。
+  define: { __OPC_VERSION__: JSON.stringify(appVersion) },
   logLevel: 'warning',
 });
+
+// 注入是否真的进了 bundle：没有它，安装版的 /api/health 会报 0.0.0-unknown。
+const bundledVersionOk = listJsFiles(bundleRoot)
+  .some((file) => fs.readFileSync(file, 'utf8').includes(JSON.stringify(appVersion)));
+if (!bundledVersionOk) {
+  throw new Error(`esbuild bundle 中未找到注入的版本号 ${appVersion}；安装版 health 会报错版本`);
+}
 
 const bundledReview = listJsFiles(bundleRoot)
   .map((file) => fs.readFileSync(file, 'utf8'))
@@ -167,7 +188,7 @@ if (!fs.existsSync(nativeAddon)) {
 
 const manifest = {
   name: 'opc-agent-backend',
-  version: '0.3.0',
+  version: appVersion,
   private: true,
   type: 'module',
   main: 'index.js',

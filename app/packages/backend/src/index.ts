@@ -9,8 +9,8 @@ import { fileURLToPath } from 'node:url';
 import { initDb, closeDb } from './data/db.js';
 import { loadTools, toolNames } from './tools/registry.js';
 import { handleRequest } from './api/routes.js';
-
-const VERSION = '0.2.0';
+// 版本号单一事实源：app/package.json（打包时由 build-backend-exe 注入，开发态读文件一次）。
+import { VERSION, VERSION_SOURCE } from './version.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = path.resolve(__dirname, '..', '..', '..');
 const IS_PACKAGED = Boolean((process as unknown as { pkg?: unknown }).pkg);
@@ -144,7 +144,7 @@ async function main(): Promise<void> {
   server.headersTimeout = 66_000;
 
   server.listen(PORT, HOST, () => {
-    console.log(`[backend] opc-agent v${VERSION} listening on http://${HOST}:${PORT}`);
+    console.log(`[backend] opc-agent v${VERSION} listening on http://${HOST}:${PORT} (version source=${VERSION_SOURCE})`);
     console.log(`[backend] dataRoot=${DATA_ROOT}`);
     console.log(`[backend] tools=${toolNames().join(', ')}`);
   });
