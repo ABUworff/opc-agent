@@ -21,7 +21,7 @@
     "pack:backend-exe": "node scripts/build-backend-exe.mjs",
     "verify:backend-exe": "node scripts/verify-packaged-backend.mjs",
     "inject": "node scripts/inject.mjs",
-    "seed:demo": "node scripts/seed-demo.mjs",
+    "seed:demo": "node --import tsx scripts/seed-demo.mjs",
     "smoke": "node --import tsx scripts/smoke.mjs",
     "smoke:t1": "node --import tsx scripts/smoke.mjs",
     "smoke:t2": "node scripts/smoke-t2.mjs",
