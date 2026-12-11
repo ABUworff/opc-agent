@@ -118,13 +118,23 @@ preload 交给 renderer，写请求放在 `x-opc-local-token` 头。进程重启
   - 设置后 `budgetUsedCny = 当日 tokens ÷ 1000 × 单价`，**四舍五入到分**（如 200 tokens × 12.5 元/1k = 2.5 元；
     200 tokens × 0.03 元/1k = 0.006 → 0.01 元）；
   - 未设置时 `budgetUsedCny = null`，`budgetUsedTokens` 照常返回，`budgetNote` 写“未设置单价，仅显示 token 用量”。
-- `budgetLimitCny` 是“用户声明的上限”，当前没有任何执行点按人民币口径阻断调用（账本记 token，见上）。
+- `budgetLimitCny` 是**硬阻断**上限（owner 拍板 D2）：同时设置了单价时，
+  `当日已用人民币 >= 上限` → 下一次**模型调用直接拒绝**并返回 `E_BUDGET_EXHAUSTED`，
+  不发任何远程请求、也不静默降级成 fake（降级会让人以为还在跑）。
+  - 阻断位置：模型 HTTP 传输层（`agents/model/openai-compatible.ts` 与 `runtime/agent-model.ts`），
+    所以内容生产、审核、Agent 运行、设置页「测试连接」四条路径都被同一处拦住；
+  - 每次阻断写一条 `audit_log`（`action=model.call.blocked`，含已用/上限/单价/tokens/端点主机，不含密钥）
+    与一条 `platform_events.model.call.blocked`；
+  - 状态里 `budgetBlocked=true`，`budgetNote` 给出「已用 X / 上限 Y」与解除方式（调高上限或清空单价）；
+  - **没设单价时不阻断**（账本只有 token，无法比较金额），只显示 token 用量。
 - 最近调用时间取自现有 `traces(tool='model_call')` 与 `budget_usage`，未新建表。
-- **DPAPI 的可迁移性**：密文绑定 Windows 用户 + 机器。换用户、换机器、重置系统凭据，密文都解不开，
-  只能重新填一次密钥（会显式降级 fake 并给出 `dpapi_decrypt_failed` 原因，不会崩、不会静默）。
-  是否要在换机器时提供“导出/导入”（仍受 DPAPI 保护）需要 owner 决定，本次不做。
-- **同一用户下的本地进程**仍能调用 DPAPI 解密（这是 `CurrentUser` 作用域的定义），
-  所以 DPAPI 挡的是“密文被拷走/被别的用户或别的机器读”，不是“同用户进程互防”。
+- **DPAPI 的可迁移性（已定 D1：不做导出/导入）**：密文绑定 Windows 用户 + 机器。换用户、换机器、
+  重置系统凭据，密文都解不开，**必须重新填写一次 Key**（会显式降级 fake 并给出 `dpapi_decrypt_failed`
+  原因，不会崩、不会静默）。不做导出的理由：受 DPAPI 保护的导出要么让用户自己保管一段可导出密钥
+  （等于把密钥搬回明文体系），要么引入口令派生（扩大攻击面），收益只是省一次粘贴。
+- **威胁模型（已定 D3）**：DPAPI `CurrentUser` 防的是**磁盘泄露与跨用户/跨机器读取**；
+  它**不防**“已经能在该 Windows 用户下执行进程”的攻击者——那种能力本来就能读环境变量、后端内存与解密结果。
+  更强的边界（每次启动输入口令派生密钥）会让每次启动都要人工输入，对目标客户（3-20 人小团队、老板自己用）不划算。
 
 ## 5. 回归
 

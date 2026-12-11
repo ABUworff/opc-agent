@@ -9,6 +9,7 @@
 import type { ModelConfigStatus } from '@opc-agent/shared';
 import { getDb } from '../../data/db.js';
 import { loadModelSelection } from './config.js';
+import { readBudgetSnapshot } from './budget-guard.js';
 import { getKeyStore, readModelConfig } from './config-store.js';
 
 /**
@@ -37,7 +38,8 @@ export function readModelConfigStatus(env: NodeJS.ProcessEnv = process.env): Mod
     : realModel ? [] : ['fake-model：未启用真实模型，语义与风格判断未执行'];
 
   const usage = readUsageSummary();
-  const price = persisted?.pricePer1kTokensCny ?? null;
+  const budget = readBudgetSnapshot();
+  const price = budget.pricePer1kTokensCny;
 
   return {
     // 已配置 = 端点 + 模型名 + 密钥三者齐备；只有部分信息时由 degradeReason 说明缺什么。
@@ -61,20 +63,16 @@ export function readModelConfigStatus(env: NodeJS.ProcessEnv = process.env): Mod
     budgetLimitCny: persisted?.budgetLimitCny ?? null,
     pricePer1kTokensCny: price,
     // 有单价才算钱（四舍五入到分）；没有单价就留空，不猜、不编。
-    budgetUsedCny: price === null ? null : tokensToCny(usage.usedTokens, price),
-    budgetUsedTokens: usage.usedTokens,
-    budgetNote: price === null ? BUDGET_NOTE_NO_PRICE : budgetNoteWithPrice(price),
+    budgetUsedCny: budget.usedCny,
+    // 与阻断判断用同一份快照，避免状态里的 token 用量和阻断依据对不上。
+    budgetUsedTokens: budget.usedTokens,
+    // 硬阻断时优先显示“为什么被拦 + 怎么解除”，否则解释金额口径。
+    budgetNote: budget.reason ?? (price === null ? BUDGET_NOTE_NO_PRICE : budgetNoteWithPrice(price)),
+    budgetBlocked: budget.blocked,
     keystoreKind: keyStore.kind,
     keystoreDegradeReason: keyStore.degradeReason,
     configFileError: stored.error,
   };
-}
-
-/** tokens × 单价 / 1000，四舍五入到分；负值/异常输入一律按 0 处理。 */
-export function tokensToCny(tokens: number | null, pricePer1kTokensCny: number): number {
-  const t = Number.isFinite(tokens ?? NaN) ? Math.max(0, Number(tokens)) : 0;
-  const p = Number.isFinite(pricePer1kTokensCny) ? Math.max(0, pricePer1kTokensCny) : 0;
-  return Math.round((t / 1000) * p * 100) / 100;
 }
 
 interface UsageSummary {

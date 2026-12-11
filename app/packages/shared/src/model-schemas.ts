@@ -37,6 +37,8 @@ export const MODEL_CONFIG_ERROR_CODES = [
   'E_MODEL_TEST_HTTP_ERROR',
   /** 网络不可达/DNS/连接被拒 */
   'E_MODEL_TEST_NETWORK',
+  /** 预算已用尽，模型调用被阻断（未发出任何远程请求） */
+  'E_BUDGET_EXHAUSTED',
 ] as const;
 
 export type ModelConfigErrorCode = (typeof MODEL_CONFIG_ERROR_CODES)[number];
@@ -94,8 +96,10 @@ export const ModelConfigStatus = Type.Object(
     budgetUsedCny: Type.Union([Type.Number(), Type.Null()]),
     /** 当日 token 用量（现有 budget_usage.cost 的真实含义） */
     budgetUsedTokens: Type.Union([Type.Number(), Type.Null()]),
-    /** 预算口径说明：为什么 CNY 列为空 */
+    /** 预算口径说明：为什么 CNY 列为空 / 为什么被阻断 */
     budgetNote: Type.Union([Type.String(), Type.Null()]),
+    /** 预算硬阻断：达到或超过上限时模型调用会被直接拒绝（E_BUDGET_EXHAUSTED） */
+    budgetBlocked: Type.Boolean(),
     /** 当前密钥存储种类（dpapi 不可用时如实回落为 memory） */
     keystoreKind: Type.Union([Type.Literal('env'), Type.Literal('memory'), Type.Literal('dpapi'), Type.Null()]),
     /** 密钥存储降级原因：dpapi_unavailable / dpapi_decrypt_failed / dpapi_corrupt / dpapi_persist_failed */

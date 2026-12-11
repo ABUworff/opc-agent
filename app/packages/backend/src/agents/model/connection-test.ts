@@ -123,9 +123,14 @@ export async function testModelConnection(options: ConnectionTestOptions = {}): 
     }
   } catch (err) {
     errorCode = classifyTransportError(err);
-    errorMessage = errorCode === 'E_MODEL_TEST_TIMEOUT'
-      ? `端点 ${timeoutMs}ms 内未回包，已按超时终止`
-      : `无法连通端点：${errorText(err)}`;
+    if (errorCode === 'E_MODEL_TEST_TIMEOUT') {
+      errorMessage = `端点 ${timeoutMs}ms 内未回包，已按超时终止`;
+    } else if (errorCode === 'E_BUDGET_EXHAUSTED') {
+      // 预算硬阻断：连探测都不发（transport 在发请求前就拒绝），原因原样带出。
+      errorMessage = errorText(err).replace(/^E_BUDGET_EXHAUSTED:\s*/, '');
+    } else {
+      errorMessage = `无法连通端点：${errorText(err)}`;
+    }
   } finally {
     // 一次探测不能留下常驻连接池；close 失败不影响结论。
     const closable = transport as HttpTransport & { close?: () => Promise<void> };
@@ -181,6 +186,8 @@ function classifyTransportError(err: unknown): ModelTestResult['errorCode'] {
   const code = String((err as { code?: unknown })?.code ?? '');
   const name = String((err as { name?: unknown })?.name ?? '');
   const message = errorText(err);
+  // 预算硬阻断发生在 transport 内、发请求之前：必须与“网络错误”区分开。
+  if (message.startsWith('E_BUDGET_EXHAUSTED')) return 'E_BUDGET_EXHAUSTED';
   if (code.startsWith('UND_ERR_HEADERS_TIMEOUT') || code.startsWith('UND_ERR_BODY_TIMEOUT')
     || code.startsWith('UND_ERR_CONNECT_TIMEOUT') || name === 'TimeoutError'
     || /ERR_TIMEOUT|timed out|timeout/i.test(message)) {

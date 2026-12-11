@@ -1,6 +1,7 @@
 /** 通用 Agent 聊天/工具调用模型网关；与旧 plan/audit 专用适配器分离。 */
 import undici from 'undici';
 import type { RemoteModelConfig } from '../agents/model/config.js';
+import { assertModelBudgetAllows } from '../agents/model/budget-guard.js';
 
 export interface ChatToolDefinition {
   type: 'function';
@@ -42,12 +43,22 @@ export function createAgentModelTransport(): AgentModelTransport {
   const { Agent, request } = undici as typeof import('undici');
   const agent = new Agent({ connect: { timeout: 10_000 }, headersTimeout: 120_000, bodyTimeout: 120_000 });
   return async ({ url, headers, body, timeoutMs }) => {
+    // 预算硬阻断：Agent 运行循环的模型调用同样在发请求前被拦住（不静默降级成 fake）。
+    assertModelBudgetAllows({ endpointHost: hostOf(url), purpose: 'agent_tool_loop' });
     const res = await request(url, {
       method: 'POST', headers: { ...headers, 'content-length': String(Buffer.byteLength(body)) },
       body, dispatcher: agent, headersTimeout: timeoutMs, bodyTimeout: timeoutMs,
     });
     return { status: res.statusCode, body: await res.body.text() };
   };
+}
+
+function hostOf(url: string): string | null {
+  try {
+    return new URL(url).host || null;
+  } catch {
+    return null;
+  }
 }
 
 export class OpenAiAgentModel implements AgentModel {

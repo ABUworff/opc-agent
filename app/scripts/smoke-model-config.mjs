@@ -666,10 +666,86 @@ try {
     ok(`扫描 dataRoot ${countFiles(dataRoot)} 个文件（含 keys/model-key.bin 密文）、6 张表、${traceRows('model_test').length} 条 model_test trace：0 命中`);
   }
 
+
   /* ====================================================================== *
-   * 12. 渲染层接线（不起 Electron）：静态文案断言 + 伪 DOM 行为断言
+   * 12. 预算硬阻断：超限后下一次模型调用被拒绝，且零远程请求
    * ====================================================================== */
-  group('12. 渲染层接线：设置页面板真的调桥接、真的显示后端结果');
+  group('12. 预算硬阻断（D2）：超限拒绝调用 + 审计 + 恢复后放行');
+  {
+    // 前置：当前是真实的 dpapi 配置（第 10 组已恢复），当日账本已有 200 tokens（第 7 组写入）。
+    const before = stub.requests.length;
+    // 单价 12.5 元/1k → 200 tokens = 2.50 元；上限压到 1 元 → 已用 >= 上限。
+    const tightened = await saveConfig({ apiKey: API_KEY, pricePer1kTokensCny: 12.5, budgetLimitCny: 1 });
+    assert.equal(tightened.status, 200, buildDebug(tightened));
+    const blockedStatus = tightened.body.status;
+    assert.equal(blockedStatus.budgetBlocked, true, `应判定为预算阻断：${JSON.stringify(blockedStatus)}`);
+    assert.equal(blockedStatus.budgetUsedCny, 2.5);
+    assert.equal(blockedStatus.budgetLimitCny, 1);
+    assert.match(String(blockedStatus.budgetNote), /预算已用尽/, '状态必须说明“预算已用尽”');
+    assert.match(String(blockedStatus.budgetNote), /已用 2\.50 元/, '状态要带已用金额');
+    assert.match(String(blockedStatus.budgetNote), /上限 1\.00 元/, '状态要带上限');
+    assert.match(String(blockedStatus.budgetNote), /解除方式/, '状态要告诉用户怎么解除');
+
+    // 真实调用路径（内容生产走同一个 transport）：必须被拒，且一个远程请求都没发。
+    const guardedAdapter = modelIndex.activeModel().adapter;
+    let guardError = null;
+    try {
+      await guardedAdapter.generatePlan('预算测试客户', '小红书', '验证预算硬阻断');
+    } catch (err) {
+      guardError = err;
+    }
+    assert.ok(guardError, '预算超限时模型调用必须失败，不能照常调用');
+    assert.match(String(guardError && guardError.message), /^E_BUDGET_EXHAUSTED/, `错误码必须是 E_BUDGET_EXHAUSTED：${guardError && guardError.message}`);
+    assert.equal(stub.requests.length, before, '被阻断的调用不得发出任何远程请求');
+
+    // 连接测试同样被拦住（transport 在发请求前拒绝）。
+    const blockedProbe = await request('POST', '/api/model/test', { withToken: true, body: {} });
+    assert.equal(blockedProbe.status, 200);
+    assert.equal(blockedProbe.body.ok, false);
+    assert.equal(blockedProbe.body.errorCode, 'E_BUDGET_EXHAUSTED', JSON.stringify(blockedProbe.body));
+    assert.match(String(blockedProbe.body.errorMessage), /预算已用尽/, '要带可读原因');
+    assert.equal(stub.requests.length, before, '被阻断的测试连接也不得发请求');
+
+    // 审计：一条 audit_log + 一条平台事件，且不含密钥与正文。
+    const auditRows = dbmod.getDb().sqlite.prepare(
+      "SELECT action, summary, detail, risk FROM audit_log WHERE action = 'model.call.blocked'",
+    ).all();
+    assert.ok(auditRows.length >= 2, `每次阻断都要留审计：${auditRows.length}`);
+    const auditDetail = JSON.parse(String(auditRows.at(-1).detail));
+    assert.equal(auditDetail.limit_cny, 1);
+    assert.equal(auditDetail.used_cny, 2.5);
+    assert.equal(auditDetail.used_tokens, 200);
+    assert.equal(JSON.stringify(auditRows).includes(API_KEY), false, '审计记录不得含密钥');
+    const blockedEvents = dbmod.getDb().sqlite.prepare(
+      "SELECT payload FROM platform_events WHERE kind = 'model.call.blocked'",
+    ).all();
+    assert.ok(blockedEvents.length >= 2, '平台事件也要留痕');
+
+    // 恢复：调高上限 → 下一次调用真的发出去（证明阻断是可解除的，不是永久锁死）。
+    const raised = await saveConfig({ pricePer1kTokensCny: 12.5, budgetLimitCny: 100 });
+    assert.equal(raised.body.status.budgetBlocked, false);
+    const beforeOk = stub.requests.length;
+    let allowedError = null;
+    try {
+      await modelIndex.activeModel().adapter.generatePlan('预算测试客户', '小红书', '恢复后应当放行');
+    } catch (err) {
+      allowedError = err;
+    }
+    assert.equal(stub.requests.length, beforeOk + 1, '上限调高后应真的发出一次远程请求');
+    assert.equal(/^E_BUDGET_EXHAUSTED/.test(String(allowedError && allowedError.message)), false,
+      `解除后不应再被预算拦住：${allowedError && allowedError.message}`);
+
+    // 没设单价 → 不阻断（账本只有 token，无法比较金额）。
+    const noPrice = await saveConfig({ pricePer1kTokensCny: null, budgetLimitCny: 1 });
+    assert.equal(noPrice.body.status.budgetBlocked, false, '没有单价时不得按金额阻断');
+    assert.equal(noPrice.body.status.budgetUsedCny, null);
+    ok('超限拒绝调用（零远程请求）+ 审计 + 可恢复；没单价时不阻断');
+  }
+
+  /* ====================================================================== *
+   * 13. 渲染层接线（不起 Electron）：静态文案断言 + 伪 DOM 行为断言
+   * ====================================================================== */
+  group('13. 渲染层接线：设置页面板真的调桥接、真的显示后端结果');
   {
     const rendererDir = path.join(appRoot, 'packages/frontend/src/renderer');
     const settingsDir = path.join(rendererDir, 'settings');
@@ -720,8 +796,9 @@ try {
       budgetNote: '未设置单价（pricePer1kTokensCny），仅显示 token 用量；在模型配置里填单价即可折算人民币',
       keystoreKind: 'dpapi', keystoreDegradeReason: null, configFileError: null,
     };
+    const canned = { status: baseStatus, test: null };
     const bridge = {
-      getModelConfig: async () => ({ ok: true, status: 200, body: baseStatus }),
+      getModelConfig: async () => ({ ok: true, status: 200, body: canned.status }),
       saveModelConfig: async (input) => {
         calls.save.push(input);
         return {
@@ -734,6 +811,7 @@ try {
       },
       testModelConnection: async () => {
         calls.test += 1;
+        if (canned.test) return { ok: true, status: 200, body: canned.test };
         return { ok: true, status: 200, body: { ok: false, latencyMs: 1234, errorCode: 'E_MODEL_TEST_UNAUTHORIZED', errorMessage: '端点拒绝鉴权（HTTP 401）；密钥未写入任何记录', httpStatus: 401 } };
       },
       clearModelKey: async () => {
@@ -805,7 +883,27 @@ try {
     assert.equal(calls.confirm, 1, '清除密钥必须二次确认');
     assert.equal(calls.clear, 1);
     assert.match(fakeText(root), /密钥已清除/, '清除后必须给出明确反馈');
-    ok('伪 DOM：状态/表单/保存/测试失败/清除全部走桥接并显示后端结果');
+
+    // 预算阻断的状态与测试反馈：不能只显示一个红点，要给出原因与解除方式。
+    canned.status = {
+      ...baseStatus,
+      configured: true, provider: 'openai-compatible', baseUrl: 'https://api.example.com/v1', model: 'gpt-4o-mini',
+      realModel: true, semanticJudgement: true, hasKey: true, egressAck: true,
+      degradeReason: null, budgetLimitCny: 1, pricePer1kTokensCny: 12.5,
+      budgetUsedCny: 2.5, budgetUsedTokens: 200, budgetBlocked: true,
+      budgetNote: '预算已用尽，模型调用被阻断：当日已用 2.50 元 / 上限 1.00 元。解除方式：调高或清空预算上限，或清空单价。',
+    };
+    canned.test = { ok: false, latencyMs: 0, errorCode: 'E_BUDGET_EXHAUSTED', errorMessage: '预算已用尽，模型调用被阻断', httpStatus: null };
+    root.querySelectorAll('button').filter((b) => b.textContent === '重新读取')[0].dispatch('click');
+    await new Promise((r) => setTimeout(r, 10));
+    root = panel.render(ctx);
+    assert.match(fakeText(root), /预算已阻断/, '状态胶囊要显示“预算已阻断”');
+    assert.match(fakeText(root), /预算已用尽，模型调用被阻断/, '要说明调用被阻断');
+    assert.match(fakeText(root), /调高或清空预算上限/, '要给出解除方式');
+    root.querySelectorAll('button').filter((b) => b.textContent === '测试连接')[0].dispatch('click');
+    await new Promise((r) => setTimeout(r, 10));
+    assert.match(fakeText(root), /E_BUDGET_EXHAUSTED|预算已用尽，模型调用被阻断/, '测试被预算拦住时要显示阻断原因');
+    ok('伪 DOM：状态/表单/保存/测试失败/清除/预算阻断全部走桥接并显示后端结果');
   }
 
   console.log(`

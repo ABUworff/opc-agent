@@ -17,6 +17,7 @@ import type {
 } from '@opc-agent/shared';
 import type { AuditModelDecision, AuditModelInput, ModelAdapter } from '../fake-model.js';
 import type { RemoteModelConfig } from './config.js';
+import { assertModelBudgetAllows } from './budget-guard.js';
 
 export interface ModelCallTrace {
   /** 仅主机名，不含路径/查询串/密钥 */
@@ -69,6 +70,8 @@ export function createUndiciTransport(): ClosableHttpTransport {
     bodyTimeout: 120_000,
   });
   const transport: HttpTransport = async ({ url, headers, body, timeoutMs }) => {
+    // 预算硬阻断：最后一道门放在发出请求之前（内容生产/审核/连接测试共用这条传输）。
+    assertModelBudgetAllows({ endpointHost: hostOf(url), purpose: 'openai-compatible' });
     const res = await request(url, {
       method: 'POST',
       headers: { ...headers, 'content-length': String(Buffer.byteLength(body)) },
@@ -219,6 +222,9 @@ export class OpenAiCompatibleModel implements ModelAdapter {
           },
         };
       } catch (err) {
+        // 预算硬阻断来自 transport（发请求之前就拒绝）：不是网络错误、不该重试，也不该被改写成
+        // E_MODEL_NETWORK —— 必须原样抛给调用方，错误码才是 E_BUDGET_EXHAUSTED。
+        if (err instanceof Error && err.message.startsWith('E_BUDGET_EXHAUSTED')) throw err;
         if (err instanceof ModelCallError && err.code !== 'E_MODEL_RATE_LIMITED' && err.code !== 'E_MODEL_SERVER_ERROR') throw err;
         lastCode = err instanceof ModelCallError ? err.code : 'E_MODEL_NETWORK';
         if (attempt > this.config.maxRetries) {
@@ -479,3 +485,12 @@ function canonicalJson(value: unknown): string {
 }
 
 export { ModelCallError };
+
+/** 只从 URL 取主机（含端口），失败返回 null：审计里不落完整地址/查询串。 */
+function hostOf(url: string): string | null {
+  try {
+    return new URL(url).host || null;
+  } catch {
+    return null;
+  }
+}

@@ -129,6 +129,7 @@
         status.semanticJudgement ? "语义判断：有" : "语义判断：无"));
       headCtl.appendChild(h("span", "pill", "密钥：" + (status.hasKey ? "已保存" : "未配置")));
       headCtl.appendChild(h("span", "pill", "存储：" + (status.keystoreKind || "—")));
+      if (status.budgetBlocked) headCtl.appendChild(h("span", "pill danger", "预算已阻断"));
     }
     headMain.appendChild(headCtl);
     head.appendChild(headMain);
@@ -162,6 +163,12 @@
         var nb = h("div", "row-note");
         nb.textContent = status.budgetNote;
         panel.appendChild(nb);
+      }
+      if (status.budgetBlocked) {
+        var bn = h("div", "row-note error");
+        bn.textContent = "预算已用尽，模型调用被阻断（E_BUDGET_EXHAUSTED）—— " + (status.budgetNote || "")
+          + " 解除方式：调高或清空预算上限，或清空单价（停止按人民币计量）。";
+        panel.appendChild(bn);
       }
       if (status.degradeReason) {
         var dn = h("div", "row-note warn");
@@ -330,7 +337,7 @@
               + (res.body.keyStored ? " · 密钥已写入" : " · 未改动密钥")
               + (warns ? " · " + warns : ""),
           };
-          ctx.toast("模型配置已保存", "ok");
+          ctx.toast(res.body.status && res.body.status.budgetBlocked ? "已保存，但预算已用尽：模型调用会被阻断" : "模型配置已保存", "ok");
           ctx.setStatus("saved");
         } else {
           STATE.feedback = { kind: "error", text: describeFailure(res) };
@@ -359,6 +366,13 @@
             STATE.feedback = { kind: "ok", text: "测试通过 · " + (t.latencyMs || 0) + "ms · HTTP " + (t.httpStatus === null ? "—" : t.httpStatus) };
             ctx.toast("测试连接通过", "ok");
             ctx.setStatus("saved");
+          } else if (t.errorCode === "E_BUDGET_EXHAUSTED") {
+            STATE.feedback = {
+              kind: "error",
+              text: "预算已用尽，模型调用被阻断 · " + (t.errorMessage || "")
+                + " 解除方式：调高或清空预算上限，或清空单价。",
+            };
+            ctx.setStatus("error");
           } else {
             STATE.feedback = {
               kind: "error",
