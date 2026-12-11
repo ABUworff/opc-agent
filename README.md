@@ -107,17 +107,17 @@ npm run dev
 - **没有代码签名。** 自己打包出来的安装包双击会触发 SmartScreen「未知发布者」。请校验 sha256 后再安装，见 [`SECURITY.md`](SECURITY.md)。
 - **发布产物不可逐字节复现。** 同一份源码每次重建 sha256 都会变（pkg SEA 打包特性）：release 附带的 sha256 只用于校验下载完整性，**不代表可重现构建**；你重建出来的哈希和我们的不一致属于正常现象，不是被篡改。发布纪律是「构建一次 → 验证 → 打包 → 不再重建」，详见 [`SECURITY.md`](SECURITY.md#发布产物不可逐字节复现)。
 - **没在干净无 Node 的机器上验证过。** 目前只在开发机上验过源码模式与打包形态；`app/release/installers/` 里是本地打包产物，随版本更新，请以 Release 页为准。
-- **发布闭环没走完**：Squirrel 的安装/升级/卸载、干净虚拟机验收、签名仍在待办里（见 [`HANDOFF.md`](HANDOFF.md) §19）。
+- **发布闭环没走完**：Squirrel 的安装/升级/卸载、干净虚拟机验收、签名仍在待办里。
 - **主窗消息页还没接真实会话列表。** 这一版真实数据只在主窗右上「真实工作区」面板里可见；消息页主体在无数据时是空态。已列为下一版优先项。
 - **CU 真桌面后端默认关闭**：不开 `native` feature 时 CU 走的是内存假桌面。
-- **`.ps1` 项目脚本通道未验收**：本机只有 Windows PowerShell 5.1（默认 Restricted）且没有 PowerShell 7，真实执行未验证；当前只覆盖 node 通道。详见 [`HANDOFF.md`](HANDOFF.md) §19.4-7。
+- **`.ps1` 项目脚本通道未验收**：本机只有 Windows PowerShell 5.1（默认 Restricted）且没有 PowerShell 7，真实执行未验证；当前只覆盖 node 通道。
 
 ## 文档
 
 - [`app/docs/api-contract.md`](app/docs/api-contract.md) — 平台 API 契约（写接口、错误码、分页）
 - [`app/docs/demo-seed.md`](app/docs/demo-seed.md) — demo 数据灌入：起隔离后端、灌数据、清理、自检与截图建议
 - [`app/docs/model-integration.md`](app/docs/model-integration.md) — 接入真实 OpenAI 兼容模型，以及未配置时的降级行为
-- [`HANDOFF.md`](HANDOFF.md) — 工程手册：现状基线、smoke 矩阵、未闭环清单
+- [`app/docs/raw-sql-and-management-trace.md`](app/docs/raw-sql-and-management-trace.md) — 哪些路由还有裸 SQL、哪些管理动作已补 trace
 - [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md) — 第三方依赖、字体与素材的许可与来源
 - [`design/前端设计方案.md`](design/前端设计方案.md) — 前端设计说明与高保真原型（`design/demos/`，纯静态可直接打开）
 - [`relay-2.0/README.md`](relay-2.0/README.md) — CU 执行器（`cu-server`）的构建说明

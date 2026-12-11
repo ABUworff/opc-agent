@@ -128,4 +128,4 @@
 2. `messages` 写接口未对 `kind` 之外的模式做枚举校验，非法值最终由工具契约报 400。
 3. 分页只支持 offset，未提供游标分页；大表（`messages`、`audit_log`）在 10k 级别以上会有扫描成本。
 4. 平台只读资源里 `users` 仍是占位（无账号体系）。
-5. 本文没有覆盖旧的 T1–T9 业务接口（`/api/events`、`/api/artifacts`、`/api/reviews`、`/api/audit`、`/api/memory`、`/api/tools/invoke`）；它们的行为见 `HANDOFF.md` §15 与各自 smoke。
+5. 本文没有覆盖旧的 T1–T9 业务接口（`/api/events`、`/api/artifacts`、`/api/reviews`、`/api/audit`、`/api/memory`、`/api/tools/invoke`）；它们的行为见各自 smoke 脚本。
