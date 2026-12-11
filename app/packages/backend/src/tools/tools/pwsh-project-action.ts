@@ -52,8 +52,10 @@ const MAX_ALLOWLIST = 32;
  * 扩展名 → runner：只有脚本类扩展名可进规范化动作，且必须与声明的 runner 一致。
  * 验收范围：`.mjs/.cjs/.js`（node 通道）由 smoke-pwsh-project 覆盖；
  * `.ps1`（`pwsh -NoProfile -NonInteractive -File`）**未在真机 pwsh 验收**，只能算声明面可用，
- * 不要对外表述为“已支持 .ps1”。未覆盖的原因是本机无 PowerShell 7（`pwsh`），
- * 只有 Windows PowerShell 5.1（与执行策略无关，不要往执行策略方向查）。
+ * 不要对外表述为“已支持 .ps1”。
+ * 未覆盖的原因是两件事叠加：本机没有 PowerShell 7（`pwsh` 不在 PATH），
+ * 且 Windows PowerShell 5.1 的默认执行策略是 Restricted（`.ps1` 默认无法加载）。
+ * 两者都要查：只装 pwsh 能解决前者，不解决后者。
  */
 const RUNNERS: Record<string, ProjectRunner> = {
   '.mjs': 'node',
