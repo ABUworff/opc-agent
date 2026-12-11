@@ -44,10 +44,18 @@ export function readModelConfigStatus(env: NodeJS.ProcessEnv = process.env): Mod
     configured: Boolean(baseUrl && modelName && apiKey),
     provider,
     endpointHost: selection.config?.endpointHost ?? hostOf(baseUrl),
+    // 完整 baseUrl 只来自持久化配置：那是用户自己在设置页填的，回填表单必须用它；
+    // 环境变量来的端点不回传（避免把运维配置当作用户可编辑项展示）。
+    baseUrl: persisted?.baseUrl ?? null,
     model: selection.config?.model ?? (modelName || null),
     realModel,
     // 显式声明：fake 永远不声称做过语义/风格判断。
     semanticJudgement: realModel,
+    hasKey: apiKey !== null,
+    egressAck: persisted?.egressAck ?? null,
+    timeoutMs: persisted?.timeoutMs ?? null,
+    maxOutputTokens: persisted?.maxOutputTokens ?? null,
+    temperature: persisted?.temperature ?? null,
     degradeReason: realModel ? null : degradations.join(' | '),
     lastCallAt: usage.lastCallAt,
     budgetLimitCny: persisted?.budgetLimitCny ?? null,

@@ -64,11 +64,24 @@ export const ModelConfigStatus = Type.Object(
     provider: Type.Union([Type.String(), Type.Null()]),
     /** 只含主机名（可带端口），不含路径/查询串/凭据 */
     endpointHost: Type.Union([Type.String(), Type.Null()]),
+    /**
+     * 已保存的完整端点地址（仅来自 model-config.json 的持久化配置，不含环境变量、不含凭据）：
+     * 设置页需要它回填 Base URL 输入框，避免用户每次重填。
+     */
+    baseUrl: Type.Union([Type.String(), Type.Null()]),
     model: Type.Union([Type.String(), Type.Null()]),
     /** 当前是否真的会调用远程模型 */
     realModel: Type.Boolean(),
     /** 显式语义判断能力；fake 或降级时恒为 false */
     semanticJudgement: Type.Boolean(),
+    /** 是否已保存密钥（只回布尔，永不回密钥本身） */
+    hasKey: Type.Boolean(),
+    /** 已保存的“允许内容外发”确认；未持久化时为 null */
+    egressAck: Type.Union([Type.Boolean(), Type.Null()]),
+    /** 已保存的模型参数，供设置页回填（避免保存时把高级参数重置成默认值） */
+    timeoutMs: Type.Union([Type.Integer({ minimum: 1000, maximum: 300000 }), Type.Null()]),
+    maxOutputTokens: Type.Union([Type.Integer({ minimum: 128, maximum: 16000 }), Type.Null()]),
+    temperature: Type.Union([Type.Number({ minimum: 0, maximum: 2 }), Type.Null()]),
     /** fake 时的明确降级原因；真实可用时为 null */
     degradeReason: Type.Union([Type.String(), Type.Null()]),
     /** 最近一次真实模型/用量记录时间（ISO） */

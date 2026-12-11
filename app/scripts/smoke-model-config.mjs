@@ -233,6 +233,13 @@ try {
     assert.equal(saved.body.status.endpointHost, `127.0.0.1:${stub.port}`, '只暴露主机名+端口，不含路径');
     assert.equal(saved.body.status.model, 'stub-model-v1');
     assert.equal(saved.body.status.provider, 'openai-compatible');
+    // 设置页表单回填所需的字段：整段 baseUrl + 模型参数 + 是否已存密钥（永不回密钥本身）。
+    assert.equal(saved.body.status.baseUrl, `${stub.base_url}/ok_probe`, '状态必须回传完整 baseUrl 供表单回填');
+    assert.equal(saved.body.status.hasKey, true, '只回布尔，不回密钥');
+    assert.equal(saved.body.status.egressAck, true);
+    assert.equal(saved.body.status.timeoutMs, 15000);
+    assert.equal(saved.body.status.maxOutputTokens, 1024);
+    assert.equal(saved.body.status.temperature, 0);
     assert.equal(saved.body.status.budgetLimitCny, 10);
     assert.equal(saved.body.status.budgetUsedCny, null, '没有单价就不许把 token 数当人民币');
     assert.equal(saved.body.status.budgetUsedTokens, 0);
@@ -395,6 +402,8 @@ try {
     const after = await getStatus();
     assert.equal(after.realModel, false);
     assert.equal(after.semanticJudgement, false);
+    assert.equal(after.hasKey, false, '清密钥后 hasKey 必须为 false');
+    assert.equal(after.baseUrl, readConfigFile().baseUrl, '清密钥不能丢非密钥配置（baseUrl 应与落盘一致）');
     // 非密钥配置保留（下次填密钥即可用），但密钥确实没了：DPAPI 密文文件必须不存在。
     assert.equal(readConfigFile().model, 'stub-model-v1');
     assert.equal(fs.existsSync(keyFile()), false, '清密钥必须同时删掉 DPAPI 密文文件');
@@ -657,7 +666,152 @@ try {
     ok(`扫描 dataRoot ${countFiles(dataRoot)} 个文件（含 keys/model-key.bin 密文）、6 张表、${traceRows('model_test').length} 条 model_test trace：0 命中`);
   }
 
-  console.log(`\n[smoke-model-config] ${passed} 组场景全部通过；dataRoot=${dataRoot}`);
+  /* ====================================================================== *
+   * 12. 渲染层接线（不起 Electron）：静态文案断言 + 伪 DOM 行为断言
+   * ====================================================================== */
+  group('12. 渲染层接线：设置页面板真的调桥接、真的显示后端结果');
+  {
+    const rendererDir = path.join(appRoot, 'packages/frontend/src/renderer');
+    const settingsDir = path.join(rendererDir, 'settings');
+    const readFile = (p) => fs.readFileSync(p, 'utf8');
+    const html = readFile(path.join(settingsDir, 'index.html'));
+    const appJs = readFile(path.join(settingsDir, 'app.js'));
+    const dataJs = readFile(path.join(settingsDir, 'data.js'));
+    const panelJs = readFile(path.join(settingsDir, 'model-panel.js'));
+    const preloadTs = readFile(path.join(appRoot, 'packages/frontend/src/preload/settings.ts'));
+    const mainTs = readFile(path.join(appRoot, 'packages/frontend/src/main/index.ts'));
+
+    // (a) 与现状矛盾的旧文案必须消失（现在默认 DPAPI，不是“仅环境变量”）
+    for (const [name, text] of [['settings/index.html', html], ['settings/app.js', appJs], ['settings/data.js', dataJs], ['settings/model-panel.js', panelJs]]) {
+      assert.equal(text.includes('仅环境变量'), false, `${name} 不得再出现“仅环境变量”文案`);
+      assert.equal(/OPC_MODEL_KEY\b/.test(text), false, `${name} 不得残留 OPC_MODEL_KEY 原型文案`);
+    }
+    // (b) 面板挂载与脚本顺序
+    assert.ok(html.indexOf('model-panel.js') > 0, 'index.html 必须加载 model-panel.js');
+    assert.ok(html.indexOf('model-panel.js') < html.indexOf('app.js'), 'model-panel.js 必须在 app.js 之前加载');
+    assert.ok(appJs.includes('OPC_MODEL_PANEL'), 'providers 页必须挂载真实模型面板');
+    // (c) 桥接方法名在 preload / 主进程 / 面板三处对齐
+    for (const fn of ['getModelConfig', 'saveModelConfig', 'testModelConnection', 'clearModelKey']) {
+      assert.ok(preloadTs.includes(fn), `preload 必须暴露 ${fn}`);
+      assert.ok(panelJs.includes(fn), `面板必须调用 ${fn}`);
+    }
+    for (const channel of ['settings:model:get', 'settings:model:save', 'settings:model:test', 'settings:model:clear-key']) {
+      assert.ok(preloadTs.includes(channel) && mainTs.includes(channel), `通道 ${channel} 必须在 preload 与主进程同时存在`);
+    }
+    // (d) 令牌与后端地址只在主进程：渲染层不得出现
+    assert.equal(panelJs.includes('x-opc-local-token'), false, '渲染层不得带一次性令牌（令牌只在主进程）');
+    assert.equal(panelJs.includes('127.0.0.1'), false, '渲染层不得拼后端地址');
+    assert.ok(mainTs.includes('x-opc-local-token'), '主进程写接口必须带一次性令牌头');
+    assert.ok(mainTs.includes('readLocalToken'), '主进程必须从数据目录读取令牌（不落盘、不回传）');
+    // 令牌不得进日志：主进程不得打印令牌值
+    assert.equal(/console\.[a-z]+\([^)]*\btoken\b/i.test(mainTs), false, '主进程不得把令牌打进日志');
+    ok('渲染层静态接线：文案不矛盾、脚本顺序正确、通道对齐、令牌只在主进程');
+
+    // (e) 伪 DOM 行为：面板真的把表单值交给桥接，真的显示后端错误
+    const fake = makeFakeDom();
+    const calls = { save: [], test: 0, clear: 0, confirm: 0 };
+    const baseStatus = {
+      configured: false, provider: null, endpointHost: null, baseUrl: null, model: null,
+      realModel: false, semanticJudgement: false, hasKey: false, egressAck: null,
+      timeoutMs: null, maxOutputTokens: null, temperature: null,
+      degradeReason: 'fake-model：未配置真实模型（OPC_MODEL_BASE_URL / OPC_MODEL_API_KEY / OPC_MODEL_NAME），语义与风格判断未执行',
+      lastCallAt: null, budgetLimitCny: null, pricePer1kTokensCny: null,
+      budgetUsedCny: null, budgetUsedTokens: 0,
+      budgetNote: '未设置单价（pricePer1kTokensCny），仅显示 token 用量；在模型配置里填单价即可折算人民币',
+      keystoreKind: 'dpapi', keystoreDegradeReason: null, configFileError: null,
+    };
+    const bridge = {
+      getModelConfig: async () => ({ ok: true, status: 200, body: baseStatus }),
+      saveModelConfig: async (input) => {
+        calls.save.push(input);
+        return {
+          ok: true, status: 200,
+          body: {
+            status: { ...baseStatus, configured: true, provider: input.provider, realModel: true, semanticJudgement: true, hasKey: Boolean(input.apiKey), baseUrl: input.baseUrl, model: input.model, degradeReason: null, pricePer1kTokensCny: input.pricePer1kTokensCny ?? null },
+            apply: 'immediate', keyStored: Boolean(input.apiKey), warnings: ['当前密钥存储为进程内存（OPC_MODEL_KEYSTORE=memory）'],
+          },
+        };
+      },
+      testModelConnection: async () => {
+        calls.test += 1;
+        return { ok: true, status: 200, body: { ok: false, latencyMs: 1234, errorCode: 'E_MODEL_TEST_UNAUTHORIZED', errorMessage: '端点拒绝鉴权（HTTP 401）；密钥未写入任何记录', httpStatus: 401 } };
+      },
+      clearModelKey: async () => {
+        calls.clear += 1;
+        return { ok: true, status: 200, body: { cleared: true, status: { ...baseStatus, hasKey: false, realModel: false, semanticJudgement: false } } };
+      },
+    };
+    const win = { opcSettings: bridge };
+    new Function('window', 'document', panelJs)(win, fake.document);
+    assert.ok(win.OPC_MODEL_PANEL && typeof win.OPC_MODEL_PANEL.render === 'function', 'model-panel.js 必须暴露 OPC_MODEL_PANEL.render');
+
+    const panel = win.OPC_MODEL_PANEL;
+    panel.__reset();
+    let root = null;
+    const ctx = {
+      rerender: () => { root = panel.render(ctx); },
+      toast: () => {},
+      setStatus: () => {},
+      confirm: (_title, _body, _cta, onOk) => { calls.confirm += 1; onOk(); },
+    };
+    root = panel.render(ctx);
+    assert.match(fakeText(root), /尚未读取|未读取/, '首次渲染应显示“未读取”，不能假装有状态');
+
+    // 拉真实状态
+    panel.ensureLoaded(ctx);
+    await new Promise((r) => setTimeout(r, 10));
+    root = panel.render(ctx);
+    assert.match(fakeText(root), /fake · 已降级/, '未配置时应显示 fake 已降级');
+    assert.match(fakeText(root), /语义判断：无/, 'fake 必须显示没有语义判断');
+    assert.match(fakeText(root), /密钥：未配置/);
+    assert.match(fakeText(root), /未设置单价/, '没有单价要显示“仅 token”口径');
+
+    // 表单 → 保存：Key 留空时不得提交 apiKey 字段
+    const inputs = root.querySelectorAll('input');
+    assert.ok(inputs.length >= 7, `表单应有 provider/baseUrl/model/apiKey/price/budget/egress 七个输入：${inputs.length}`);
+    inputs[1].value = 'https://api.example.com/v1'; inputs[1].dispatch('input');
+    inputs[2].value = 'gpt-4o-mini'; inputs[2].dispatch('input');
+    const saveBtn = () => root.querySelectorAll('button').filter((b) => b.textContent === '保存配置')[0];
+    assert.ok(saveBtn(), '必须有「保存配置」按钮');
+    saveBtn().dispatch('click');
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(calls.save.length, 1, '点一次保存应恰好调一次 saveModelConfig');
+    assert.equal(calls.save[0].baseUrl, 'https://api.example.com/v1');
+    assert.equal(calls.save[0].model, 'gpt-4o-mini');
+    assert.equal(Object.hasOwn(calls.save[0], 'apiKey'), false, 'Key 留空时不得提交 apiKey 字段（避免清空已保存密钥）');
+    assert.equal(calls.save[0].egressAck, false, '外发确认应跟随勾选框');
+    root = panel.render(ctx);
+    assert.match(fakeText(root), /已保存（立即生效）/, '保存后必须显示生效方式');
+
+    // 填了 Key 就必须提交
+    root.querySelectorAll('input')[3].value = 'sk-ui-test-key-1234567890';
+    root.querySelectorAll('input')[3].dispatch('input');
+    root.querySelectorAll('button').filter((b) => b.textContent === '保存配置')[0].dispatch('click');
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(calls.save[1].apiKey, 'sk-ui-test-key-1234567890', '填了 Key 必须提交');
+
+    // 测试连接失败：错误码要原样显示
+    root = panel.render(ctx);
+    root.querySelectorAll('button').filter((b) => b.textContent === '测试连接')[0].dispatch('click');
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(calls.test, 1);
+    assert.match(fakeText(root), /E_MODEL_TEST_UNAUTHORIZED/, '测试失败必须显示后端错误码');
+    assert.match(fakeText(root), /1234ms/, '测试失败也要显示耗时');
+
+    // 清除 Key：必须二次确认，且回 fake
+    root = panel.render(ctx);
+    root.querySelectorAll('button').filter((b) => b.textContent === '清除密钥')[0].dispatch('click');
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(calls.confirm, 1, '清除密钥必须二次确认');
+    assert.equal(calls.clear, 1);
+    assert.match(fakeText(root), /密钥已清除/, '清除后必须给出明确反馈');
+    ok('伪 DOM：状态/表单/保存/测试失败/清除全部走桥接并显示后端结果');
+  }
+
+  console.log(`
+[smoke-model-config] ${passed} 组场景全部通过；dataRoot=${dataRoot}`);
+
+
 } catch (err) {
   console.error('\n[smoke-model-config] FAILED:', err instanceof Error ? err.stack ?? err.message : String(err));
   process.exitCode = 1;
@@ -671,6 +825,51 @@ try {
   } else {
     console.log(`[smoke-model-config] dataRoot 已保留：${dataRoot}`);
   }
+}
+
+/** 伪 DOM 节点：只实现 model-panel.js 用到的最小面（完全在 Node 里跑，不起 Electron）。 */
+function makeFakeDom() {
+  const document = {
+    createElement: (tag) => {
+      const node = {
+        tagName: String(tag).toUpperCase(),
+        className: '', textContent: '', id: '', value: '', type: '', placeholder: '',
+        autocomplete: '', spellcheck: true, checked: false, disabled: false,
+        min: '', max: '', step: '', hidden: false,
+        style: {},
+        children: [],
+        listeners: {},
+        appendChild(child) { node.children.push(child); return child; },
+        addEventListener(ev, fn) { (node.listeners[ev] = node.listeners[ev] || []).push(fn); },
+        dispatch(ev) { for (const fn of node.listeners[ev] || []) fn({ target: node }); },
+        querySelectorAll(sel) {
+          const want = String(sel).toUpperCase();
+          const out = [];
+          (function walk(n) {
+            for (const child of n.children) {
+              if (child.tagName === want) out.push(child);
+              walk(child);
+            }
+          })(node);
+          return out;
+        },
+      };
+      return node;
+    },
+  };
+  return { document };
+}
+
+/** 收集节点树里的可见文本（含输入框当前值），用于断言渲染结果。 */
+function fakeText(node, out = []) {
+  if (!node) return '';
+  if (node.tagName === 'INPUT') {
+    out.push(`${node.placeholder || ''}${node.value || ''}${node.checked ? 'checked' : ''}`);
+  } else if (node.textContent) {
+    out.push(String(node.textContent));
+  }
+  for (const child of node.children || []) fakeText(child, out);
+  return out.join(' ');
 }
 
 function buildDebug(res) {
