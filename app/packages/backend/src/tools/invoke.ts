@@ -176,6 +176,16 @@ export async function invokeTool<I, O>(
     });
   }
 
+  // 工具自带的入参纯校验：必须早于「是否需要审批」的判断，否则非法入参会先被
+  // 挂成一条必然失败的审批（owner 批准后才看到错误，审批中心留下噪声记录）。
+  // 钩子只做校验不执行；错误码沿用钩子自身抛出（categorize 不新造码）。
+  try {
+    tool.preValidateInput?.(input as I);
+  } catch (err) {
+    const error = categorize(err, tool, 0);
+    return reject(meta, input, error.code, error.message, 0, started);
+  }
+
   const { decideToolPolicy, acquireConcurrency } = await import('./policy.js');
   const policy = await decideToolPolicy(tool as ToolDefinition, {
     tenantId: opts.tenantId, sessionId: opts.sessionId, actor: opts.actor,

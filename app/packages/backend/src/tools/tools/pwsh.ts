@@ -8,6 +8,8 @@
  * 2. 项目脚本通道（Task 2）：调用方声明 project_script（脚本路径 + 参数白名单 + 期望命令形态），
  *    审批绑定该规范化动作的哈希，批准后只执行这一份 argv；没有声明的调用仍按通道 1 拒绝。
  */
+import fs from 'node:fs';
+import path from 'node:path';
 import { execa } from 'execa';
 import type { ToolContext, ToolDefinition } from '@opc-agent/shared';
 import { PwshInput, PwshOutput } from '@opc-agent/shared';
@@ -78,7 +80,8 @@ export const tool: ToolDefinition<In, Out> = {
     { code: 'E_PWSH_SCRIPT_NOT_FOUND', meaning: '项目脚本不存在、不是普通文件或不在允许根内' },
     { code: 'E_TIMEOUT', meaning: '执行超时' },
     { code: 'E_OUTPUT_TOO_LARGE', meaning: '输出超过上限，显式失败且不返回被截断内容' },
-    { code: 'E_COMMAND_FAILED', meaning: '命令无法启动或执行失败（没有退出码）' },
+    { code: 'E_COMMAND_NOT_FOUND', meaning: '命令无法启动：可执行文件不存在或不在 PATH 内' },
+    { code: 'E_COMMAND_FAILED', meaning: '执行失败且拿不到退出码（非命令缺失）' },
   ],
   retryable: false,
   family: 'command',
@@ -91,6 +94,11 @@ export const tool: ToolDefinition<In, Out> = {
   exposures: ['agent', 'http', 'internal'],
   permissions: ['command.exec'],
   limits: { max_output_bytes: 1024 * 1024, max_timeout_ms: 120_000 },
+  // 声明层纯校验：非法声明在审批判定之前就失败，不产生「批准后必然失败」的审批行。
+  // 复用 normalizeProjectAction，规则只有这一处，不在此另写一套。
+  preValidateInput: (input) => {
+    if (input.project_script) normalizeProjectAction(input.project_script);
+  },
   run: async (input, ctx) => {
     const limits: ExecLimits = {
       timeoutMs: input.timeoutMs ?? 30000,
@@ -149,7 +157,7 @@ async function execute(command: string, args: string[], limits: ExecLimits): Pro
     };
   } catch (err) {
     const e = err as {
-      timedOut?: boolean; isMaxBuffer?: boolean; exitCode?: number;
+      code?: string; timedOut?: boolean; isMaxBuffer?: boolean; exitCode?: number;
       stdout?: string | Uint8Array; stderr?: string | Uint8Array; message?: string;
     };
     if (e.timedOut) throw new Error('E_TIMEOUT: 命令执行超时');
@@ -157,6 +165,11 @@ async function execute(command: string, args: string[], limits: ExecLimits): Pro
     // 否则会被当成正常结果，把被截断的输出冒充成完整输出。
     if (e.isMaxBuffer) {
       throw new Error(`E_OUTPUT_TOO_LARGE: 输出超过上限 ${maxOutputBytes} 字节，已终止且不返回截断内容`);
+    }
+    // 命令根本没启动起来：必须先于退出码分支判断，否则「环境缺可执行文件」会被
+    // 当成「脚本正常执行但退出码非 0」（缺陷 G）。
+    if (commandNotStarted(e, command)) {
+      throw new Error(`E_COMMAND_NOT_FOUND: 命令 ${command} 无法启动（可能未安装或不在 PATH）`);
     }
     if (typeof e.exitCode === 'number') {
       // 非零退出是正常执行结果，返回结构化输出而非抛异常
@@ -169,6 +182,47 @@ async function execute(command: string, args: string[], limits: ExecLimits): Pro
     }
     throw new Error(`E_COMMAND_FAILED: ${e.message ?? '执行失败'}`);
   }
+}
+
+/**
+ * 「命令无法启动」判定（缺陷 G）。只保留两路，两路都不是「读 stderr 猜」：
+ *   1. 真实 ENOENT（例：POSIX 上的缺失命令）；
+ *   2. win32 上该命令无法在 PATH + PATHEXT 内解析（与语言环境无关；win32 缺失命令
+ *      走的是 cmd.exe 兜底，不会给 ENOENT，实际靠这条）。
+ * 不用 cmd/sh 的「命令不存在」文案匹配，因为它是纯误报来源：
+ *   - 正报不了：zh-CN 代码页 936，cmd 报错是 GBK 字节，utf8 解码是乱码，文案匹配不到；
+ *   - 会误报：脚本自己往 stderr 打「is not recognized / 不是内部或外部命令」时，
+ *     会被当成命令未启动，把真实执行的退出码吞掉。
+ * 判断只认「命令本身不存在」，真实执行后的非零退出不在此列。
+ */
+function commandNotStarted(e: { code?: string }, command: string): boolean {
+  if (e.code === 'ENOENT') return true;
+  return process.platform === 'win32' && !resolvesOnPath(command);
+}
+
+/**
+ * 命令能否被解析。带分隔符/盘符的形态不像注释里以为的那样会走 ENOENT：
+ * 实测 win32 上 `C:/nonexistent-dir/node.exe` 同样是 exitCode=1（libuv 把不存在的
+ * 路径也交给 cmd.exe 兜底），所以这里按真实文件判断，不能直接返回「能解析」。
+ */
+function resolvesOnPath(command: string): boolean {
+  if (!command) return true;
+  if (command.includes('/') || command.includes('\\')) {
+    try { return fs.statSync(command).isFile(); } catch { return false; }
+  }
+  const extensions = (process.env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean);
+  const names = extensions.some((ext) => command.toLowerCase().endsWith(ext.toLowerCase()))
+    ? [command]
+    : extensions.map((ext) => command + ext);
+  return (process.env.PATH ?? '')
+    .split(path.delimiter)
+    .filter(Boolean)
+    .some((dir) => {
+      const base = dir.replace(/^"|"$/g, '');
+      return names.some((name) => {
+        try { return fs.statSync(path.join(base, name)).isFile(); } catch { return false; }
+      });
+    });
 }
 
 /** 解码命令输出；超限显式失败（绝不返回半截内容冒充完整输出） */
