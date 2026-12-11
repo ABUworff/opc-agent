@@ -242,6 +242,8 @@ if (cuSource) {
 
 const report = {
   artifact: outputExe,
+  // 版本号与 esbuild define 注入、pkg manifest 同源，便于事后核对这份报告打的是哪个版本。
+  version: appVersion,
   bytes: fs.statSync(outputExe).size,
   sha256: hash,
   target,
@@ -258,7 +260,14 @@ const report = {
     packaging: 'pkg VFS asset；运行时由 pkg 释放到 PKG_NATIVE_CACHE_PATH 后 dlopen',
   },
 };
-fs.writeFileSync(path.join(releaseRoot, 'opc-agent-backend.build.json'), JSON.stringify(report, null, 2));
+const buildReportPath = path.join(releaseRoot, 'opc-agent-backend.build.json');
+fs.writeFileSync(buildReportPath, JSON.stringify(report, null, 2));
+
+// 报告写盘后回读断言，避免“报告版本”与 app/package.json 漂移（不是只比内存里的那个变量）。
+const writtenVersion = JSON.parse(fs.readFileSync(buildReportPath, 'utf8')).version;
+if (writtenVersion !== readAppVersion()) {
+  throw new Error(`build.json.version=${writtenVersion} 与 app/package.json=${readAppVersion()} 不一致`);
+}
 
 console.log('[build-backend-exe] 4/4 完成');
 console.log(`[build-backend-exe] path=${outputExe}`);
