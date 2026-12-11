@@ -80,21 +80,21 @@
 | `app/assets/brand/exports/**`、`app/assets/brand/preview/**` | `tools/*.cjs` 重新生成的构建产物（部分派生自上述轮廓位图） |
 | 字体轮廓导出脚本（`outline_text.py`、`build-gothic-variants.cjs`） | 直接读取系统字体、产出不可再分发轮廓，**已从仓库删除**；需要时须自备字体在本地重建 `outline.json`。`tools/finalize-brand.cjs` 检测到该文件缺失时会报错退出，不再自动生成 |
 
-### 3.3 待定：office-floor.jpg
+### 3.3 已知风险：office-floor.jpg（v0.3.1 替换）
 
-`app/packages/frontend/src/renderer/assets/office-floor.jpg` 为 **MiniMax AI（海螺）生成图**，EXIF 内嵌 AIGC 隐式标识（`ContentProducer=MiniMax AI`）。
+`app/packages/frontend/src/renderer/assets/office-floor.jpg`（以及旧 demo 的两份副本）为 **MiniMax AI（海螺）生成图**，EXIF 内嵌 AIGC 隐式标识（`ContentProducer=MiniMax AI`）。
 
 - 依《人工智能生成合成内容标识办法》，该隐式标识**不得删除、篡改或伪造**，当前文件按原字节保留。
-- 再分发权未核实（本机无 MiniMax 用户协议文本）。替换为自绘平面图/CC0 素材的方案由前端设计任务决定；在此之前保留原文件与标识。
+- **再分发权未核实**（本机无 MiniMax 用户协议文本）。本仓库以 MIT 授权，但**不对此图片主张任何授权**；如果你是权利人并认为此处分发不当，请开 issue，我们会立即移除。
+- 已排定 **v0.3.1 替换为自绘平面图**（方案与方向稿已完成），届时该图会从仓库与安装包中移除。
 
 ---
 
-## 4. relay-2.0 / CU 执行器（**待第三阶段处理**）
+## 4. relay-2.0 / CU 执行器
 
-- `relay-2.0/` 是第三方交付（上游 `github.com/ABUworff/relay-2.0`），本仓库已入库 327 文件；`relay-2.0/Cargo.toml` 声明 `license = "MIT OR Apache-2.0"`，但整树**没有许可证全文**（无 `LICENSE`/`COPYING`/`NOTICE`）。→ 当前状态下不得作为开源发布物的一部分继续分发。
-- 附带风险：`relay-2.0/desktop/build/licenses/ffmpeg-GPL-3.0.txt` 已入库，`desktop/` 依赖 `ffmpeg-static`（自述 GPL-3.0-or-later）；一旦有人 `npm i` 后打包 `desktop`，将产生 GPLv3 分发义务。
-- 公开仓应只保留本项目的 **CU 适配层**：`app/packages/backend/src/tools/tools/{cu.ts,cu-adapter.ts,cu-mcp-adapter.ts,cu-policy.ts}`；CU 执行器由使用者自备（`OPC_CU_BINARY` 环境变量或 `bin/cu-server.exe`），缺失时安全降级为 mock。
-- 处置方案与证据见 `.verify/opensource-audit/REPORT.md` §2.3（推荐方案 A：整体移出公开仓）。
+- `relay-2.0/` 原为上游 `github.com/ABUworff/relay-2.0` 的整树副本（327 文件）。公开仓**只保留 CU 子系统**：`relay-2.0/crates/{cu,shared,mcp}` + 根 `Cargo.toml`/`Cargo.lock`/`README.md`；`desktop/`、`web/`、其余 crate 已移出（含依赖 GPL 的 `ffmpeg-static` 的 `desktop/`）。
+- 许可证：根 `relay-2.0/Cargo.toml` 与本项目一致使用 MIT。
+- CU 执行器（`cu-server`）需自行构建：`cd relay-2.0 && cargo build -p relay-cu --bin cu-server`；也可用 `OPC_CU_BINARY` 指定已有二进制。缺失时安全降级为 mock。
 
 ---
 
