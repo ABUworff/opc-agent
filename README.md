@@ -129,7 +129,7 @@ npm run dev
 
 可以联系作者做**部署与陪跑（付费）**，三档：基础部署约 ¥2,980、标准陪跑约 ¥9,800、深度定制 ¥28,000 起。先做一次免费诊断再决定。
 
-👉 **入口：开一个 [部署咨询 Issue](../../issues/new?template=deployment-request.yml)**（表单会问行业、团队规模、最耗时的环节、预算档；不要贴密钥）。
+👉 **入口：开一个 [部署咨询 Issue](https://github.com/ABUworff/opc-agent/issues/new?template=deployment-request.yml)**（表单会问行业、团队规模、最耗时的环节、预算档；不要贴密钥）。
 
 > 说明：目前只走 GitHub Issue，没有公开私人联系方式。会在 2 个工作日内回复。
 
