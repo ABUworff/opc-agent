@@ -10,6 +10,7 @@
 **/out/
 **/.vite/
 **/.pack-tmp/
+**/.runtime/
 **/release/
 /app/data/
 **/target/
@@ -21,3 +22,26 @@ design/shots/
 **/.env
 *.local
 **/*.local
+
+# 品牌构建产物：由 app/assets/brand/tools/*.cjs 重新生成，不入库
+/app/assets/brand/exports/
+/app/assets/brand/preview/
+
+# 不可再分发：这些文件内嵌 Windows 系统字体轮廓
+#   variants/ = Microsoft YaHei Bold + Century / Century Gothic / Franklin Gothic / STKAITI
+#   outline.json = 上述全部字体 + Segoe UI Bold/Semibold / KaiTi 的字形路径
+/app/assets/brand/svg/variants/
+/app/assets/brand/tools/outline.json
+
+# 设计稿过程截图
+/design/demos/*/shots/
+
+# 一次性的下划线调试/截图脚本
+/design/demos/**/_*.mjs
+/design/demos/settings/_*.js
+
+# 内部施工规范（如需公开请移入 docs/specs/ 后删除本行）
+/.trae/
+
+# 历史遗留：bash 把 $null 当变量展开留下的空文件
+/app/$null
