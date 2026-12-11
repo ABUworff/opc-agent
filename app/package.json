@@ -33,6 +33,7 @@
     "smoke:t8": "node scripts/smoke-t8.mjs",
     "smoke:t9": "node scripts/smoke-t9.mjs",
     "smoke:approvals": "node --import tsx scripts/smoke-approvals.mjs",
+    "smoke:pwsh-project": "node --import tsx scripts/smoke-pwsh-project.mjs",
     "smoke:review": "node scripts/smoke-review.mjs",
     "smoke:edit": "node --import tsx scripts/smoke-edit.mjs",
     "smoke:sensitive": "node --import tsx scripts/smoke-sensitive.mjs",
