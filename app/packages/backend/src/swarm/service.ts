@@ -350,21 +350,35 @@ function reload(tenantId: string, swarmId: string): SwarmDetail {
   return { swarm: toSwarmView(row, tenantId), members, counts: countMembers(members) };
 }
 
+/** agent_runs 里代表「工作尚未结束」的状态；与 agent-loop 的 RECOVERABLE_RUN_STATUSES 一致。 */
+const UNFINISHED_RUN_STATUSES = ['queued', 'running', 'waiting', 'waiting_approval', 'canceling'] as const;
+
 /**
  * 成员 Agent 归档（配额卫生）：swarm 到达终态或取消后，其成员 Agent 行写入 archived_at。
  * - 保留行、任务、运行与审计（不删除任何证据），只是不再占用每租户「未归档 Agent」配额；
+ * - 归档判据是「该成员没有未终态运行」，不是「所属 swarm 已终态」：swarm 状态只是聚合代理，
+ *   用它代理个体状态会在任何 run 未及时终态的时序上把 Agent 提前回收，之后恢复只能得到
+ *   E_AGENT_NOT_FOUND。未满足条件时本次跳过，由后续 reconcile 补齐（见 recoverSwarms）；
+ * - 同时把 status 置为 archived：否则会出现 `status='active'` + `archived_at` 有值的误导组合
+ *   （列表里像还活着，实际任何 run/wait 都报不存在），与 org 服务的 archiveAgent 语义保持一致；
  * - 条件 UPDATE `archived_at IS NULL`，因此 reconcile/cancel 反复调用都幂等；
  * - 不写审计/事件（终态与取消本身已有聚合审计），避免重复调用产生可观测差异。
  */
 function archiveMemberAgents(tenantId: string, swarmId: string, at: string): number {
+  const placeholders = UNFINISHED_RUN_STATUSES.map(() => '?').join(',');
   const update = db().prepare(`
-    UPDATE agents SET archived_at = COALESCE(archived_at, ?), updated_at = ?
+    UPDATE agents SET archived_at = COALESCE(archived_at, ?), status = 'archived', updated_at = ?
     WHERE tenant_id = ? AND archived_at IS NULL
       AND id IN (
         SELECT agent_id FROM swarm_members
         WHERE tenant_id = ? AND swarm_id = ? AND agent_id IS NOT NULL
       )
-  `).run(at, at, tenantId, tenantId, swarmId);
+      AND NOT EXISTS (
+        SELECT 1 FROM agent_runs r
+        WHERE r.tenant_id = agents.tenant_id AND r.agent_id = agents.id
+          AND r.status IN (${placeholders})
+      )
+  `).run(at, at, tenantId, tenantId, swarmId, ...UNFINISHED_RUN_STATUSES);
   return update.changes;
 }
 
@@ -460,6 +474,7 @@ export function reconcileSwarm(tenantId: string, swarmId: string): SwarmDetail {
       });
     }
     // 终态后归档成员 Agent：释放租户 Agent 配额（行保留，审计不丢）。
+    // 归档要求成员运行已终态；条件不满足时推迟，等下一次 reconcile 补齐。
     if (TERMINAL_SWARM_STATUSES.has(nextSwarmStatus)) archiveMemberAgents(tenantId, swarmId, at);
   });
   return reload(tenantId, swarmId);
@@ -928,10 +943,23 @@ export async function cancelSwarm(
   };
 }
 
-/** 启动恢复：把所有未终态的 swarm 与真实运行状态对齐并写终态汇总。 */
+/**
+ * 启动恢复：把所有未终态的 swarm 与真实运行状态对齐并写终态汇总。
+ *
+ * 归档是「等成员运行终态」才做的，因此终态 swarm 可能留下未归档成员（归档被推迟）。
+ * 这里把这类 swarm 也纳入扫描：否则进程重启后只有等到有人再次 status/wait/aggregate
+ * 才会补归档，配额会一直悬着。
+ */
 export function recoverSwarms(): { scanned: number; changed: number; details: Array<{ swarm_id: string; status: string }> } {
   const rows = db().prepare(`
-    SELECT id, tenant_id, status FROM swarms WHERE status IN ('creating','running') ORDER BY created_at ASC LIMIT 500
+    SELECT s.id, s.tenant_id, s.status FROM swarms s
+    WHERE s.status IN ('creating','running')
+       OR (s.status IN ('completed','failed','canceled') AND EXISTS (
+         SELECT 1 FROM swarm_members m
+         JOIN agents a ON a.id = m.agent_id AND a.tenant_id = m.tenant_id
+         WHERE m.tenant_id = s.tenant_id AND m.swarm_id = s.id AND a.archived_at IS NULL
+       ))
+    ORDER BY s.created_at ASC LIMIT 500
   `).all() as Array<{ id: string; tenant_id: string; status: string }>;
   const details: Array<{ swarm_id: string; status: string }> = [];
   let changed = 0;

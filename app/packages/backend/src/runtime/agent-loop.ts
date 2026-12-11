@@ -160,7 +160,12 @@ export async function executeRun(
     const rowStatus = String(row.status);
     if (['completed', 'failed', 'canceled'].includes(rowStatus)) {
       cancelRequests.delete(runId);
-      return parseState(row);
+      // 早退：state 里存的是上次落库时的状态文本，可能已被其他路径改写成 DB 的终态
+      // （例如 swarm_cancel 直接把 run 置 canceled，而 state 仍写着 waiting_approval）。
+      // 以 DB 的 status 为准，避免调用方拿到与库里不一致的状态。
+      const terminal = parseState(row);
+      terminal.status = rowStatus;
+      return terminal;
     }
     if ((rowStatus === 'waiting' || rowStatus === 'waiting_approval') && !resume) {
       // 挂起的运行只能由明确的恢复事件续跑：调度器/重复 executeRun 不得再调模型。
@@ -638,6 +643,34 @@ function failInterruptedRun(run: RunRow, code: string, message: string): RunReco
   return { run_id: run.id, tenant_id: run.tenant_id, previous_status: run.status, action: 'failed', code, message };
 }
 
+/** 归档语义的续跑失败：Agent 已被回收，不是运行数据损坏。 */
+const AGENT_ARCHIVED_MESSAGE =
+  'E_RUN_AGENT_ARCHIVED: 所属 Agent 已随 Swarm 归档，该运行无法续跑；如需继续请重新派生成员';
+
+/**
+ * 续跑失败时区分「运行本身坏了」与「所属 Agent 被回收了」。
+ * `authenticateAgent` 的 `E_AGENT_NOT_FOUND` 只说明 Agent 不可用（常态是归档），原样抛给运维
+ * 会被误判成数据损坏；这里换算成专门错误码，并把结论同步写回 run.error，让库与恢复结论一致。
+ * 注意：不放宽 `authenticateAgent` 的 `archived_at IS NULL`（那是权限边界），只做语义区分。
+ */
+function reclassifyResumeFailure(run: RunRow, failure: unknown): { code: string; message: string } {
+  const raw = String(failure ?? 'E_RUN_RESUME_FAILED');
+  const code = errorCode(raw);
+  if (code !== 'E_AGENT_NOT_FOUND') return { code, message: raw };
+  const db = getDb().sqlite;
+  const current = db.prepare('SELECT state,turn FROM agent_runs WHERE id=?').get(run.id) as
+    { state: unknown; turn: unknown } | undefined;
+  if (current) {
+    const state = parseStateText(current.state, run.id, 'failed', current.turn);
+    state.status = 'failed';
+    state.error = AGENT_ARCHIVED_MESSAGE;
+    db.prepare(`
+      UPDATE agent_runs SET error=?, state=?, updated_at=? WHERE id=? AND status='failed'
+    `).run(AGENT_ARCHIVED_MESSAGE, JSON.stringify(state), nowIso(), run.id);
+  }
+  return { code: 'E_RUN_AGENT_ARCHIVED', message: AGENT_ARCHIVED_MESSAGE };
+}
+
 interface WaitRowLite {
   id: string;
   status: string;
@@ -701,10 +734,11 @@ async function recoverWaitingRun(run: RunRow): Promise<RunRecoveryEntry> {
   }
   if (state.status === 'failed') {
     // 续跑不可用（例如没有配置模型）：不谎报成功，交回明确错误码。
+    const failure = reclassifyResumeFailure(run, state.error);
     return {
       run_id: run.id, tenant_id: run.tenant_id, previous_status: run.status,
-      action: 'failed', code: errorCode(String(state.error ?? 'E_RUN_RESUME_FAILED')),
-      message: `按等待 ${wait.id} 续跑失败：${state.error ?? '未知原因'}`,
+      action: 'failed', code: failure.code,
+      message: `按等待 ${wait.id} 续跑失败：${failure.message}`,
     };
   }
   recordRunRecovery({
@@ -768,10 +802,11 @@ async function recoverWaitingApprovalRun(run: RunRow): Promise<RunRecoveryEntry>
     };
   }
   if (state.status === 'failed') {
+    const failure = reclassifyResumeFailure(run, state.error);
     return {
       run_id: run.id, tenant_id: run.tenant_id, previous_status: run.status,
-      action: 'failed', code: errorCode(String(state.error ?? 'E_RUN_RESUME_FAILED')),
-      message: `按审批 ${approval.id}（${effective}）续跑失败：${state.error ?? '未知原因'}`,
+      action: 'failed', code: failure.code,
+      message: `按审批 ${approval.id}（${effective}）续跑失败：${failure.message}`,
     };
   }
   return {
