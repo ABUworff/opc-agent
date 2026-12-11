@@ -13,7 +13,7 @@ import {
   type HealthOutput,
 } from '@opc-agent/shared';
 import { queryTraces } from '../trace/tracer.js';
-import { getSession, createSession } from '../session/session.js';
+import { getSession, createSession, listBusinessSessions } from '../session/session.js';
 import { ensureOwnerConsoleSession, OWNER_CONSOLE_SESSION_ALIAS } from './owner-session.js';
 import { ensureTenant } from '../data/tenant.js';
 import { getDb } from '../data/db.js';
@@ -79,13 +79,7 @@ const routes: Record<string, Partial<Record<string, Route>>> = {
         return;
       }
       // 只列业务会话：独立 agent session（§10-2）与 memory session 不混入业务列表。
-      const rows = getDb().sqlite.prepare(`
-        SELECT session_id, tenant_id, status, created_at, updated_at, checkpoint
-        FROM sessions
-        WHERE tenant_id = ? AND kind = 'business' AND session_id NOT LIKE 'memory-%'
-        ORDER BY updated_at DESC LIMIT 20
-      `).all(tenantId);
-      sendJson(res, 200, { sessions: rows });
+      sendJson(res, 200, { sessions: listBusinessSessions(tenantId) });
     },
     POST: async (req, res, _url) => {
       const body = await readBody(req);
