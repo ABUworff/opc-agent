@@ -3,9 +3,9 @@
  *
  * 覆盖范围与 `npm run smoke:all` 的**后端部分**等价：
  *   1. 旧业务链 T1–T9 + 复核专项（直接跑各脚本）
- *   2. 本轮新增真实后端 smoke 15 套（`smoke-tool-layer.mjs`：
- *      edit/sensitive/org-chat/tasks/approvals/wait-heartbeat/wait-bridge/run-recovery/
- *      platform-api/network/cu-policy/agent-loop/extensions/swarm/data-root）
+ *   2. 工具层真实后端 smoke（`smoke-tool-layer.mjs`；套件清单的唯一来源是
+ *      `smoke-tool-layer-suites.mjs`）。套数以清单长度为准，本文件不写死数字——
+ *      之前汇总行写死「17 套」，清单加到 19 套后打印就和事实不符。
  *
  * 为什么不在本文件里跑 `smoke:frontend` / `smoke:platform-ui`：
  *   这两套是真实 Electron + CDP 的前端验收，自带桩后端与独立 dataRoot，与“被测后端进程”无关。
@@ -18,6 +18,7 @@
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { toolLayerSuites } from './smoke-tool-layer-suites.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const appRoot = path.resolve(here, '..');
@@ -36,7 +37,7 @@ const steps = [
   ['smoke-t9.mjs', []],
   // 复核可重放与绑定验收同样自起隔离后端。
   ['smoke-review.mjs', []],
-  // 本轮新增工具层 15 套真实后端 smoke（Task 13 / TR-13.1）；其内部只在失败时整体非零退出。
+  // 工具层真实后端 smoke（Task 13 / TR-13.1）；其内部只在失败时整体非零退出。
   ['smoke-tool-layer.mjs', []],
 ];
 
@@ -50,4 +51,4 @@ for (const [file, prefix] of steps) {
     process.exit(r.status ?? 1);
   }
 }
-console.log('\n[smoke:all] T1-T9 + review + tool-layer(17 套) all passed');
+console.log(`\n[smoke:all] T1-T9 + review + tool-layer(${toolLayerSuites.length} 套) all passed`);

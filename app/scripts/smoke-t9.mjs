@@ -56,10 +56,24 @@ async function req(base, pathname, init) {
 
 async function waitHealth(base, child, logRef, timeoutMs = 60_000) {
   const started = Date.now();
+  let attempts = 0;
+  let lastStatus = null;
+  let lastError = null;
+
+  // fetch 失败可能是连接被拒、超时（DOMException）或版本断言抛出的普通 Error；
+  // 统一取到最具体的错误码，别让超时报告只剩一句“超时”。
+  const describeError = (err) => {
+    const code = err?.code ?? err?.cause?.code ?? err?.name ?? 'Error';
+    return `${code}: ${err?.message ?? String(err)}`;
+  };
+
   while (Date.now() - started < timeoutMs) {
     if (child.exitCode !== null) throw new Error(`后端提前退出：\n${logRef.text.slice(-4000)}`);
+    attempts++;
     try {
       const r = await fetch(`${base}/api/health`, { signal: AbortSignal.timeout(1000) });
+      lastStatus = r.status;
+      lastError = null;
       if (r.status === 200) {
         // 版本漂移会直接让 /api/health 与安装包对不上：这里当场断言，不给“看起来正常”留空间。
         const body = await r.json();
@@ -68,10 +82,22 @@ async function waitHealth(base, child, logRef, timeoutMs = 60_000) {
         }
         return;
       }
-    } catch { /* 继续等 */ }
+    } catch (err) {
+      // 记录而非吞掉：超时抛出时带上最后一次的真实原因（含版本不一致），
+      // 否则版本漂移/端口冲突都只会表现成“等待健康检查超时”，把排查方向带偏。
+      lastError = describeError(err);
+    }
     await new Promise((r) => setTimeout(r, 300));
   }
-  throw new Error(`等待健康检查超时：\n${logRef.text.slice(-4000)}`);
+  const diagnostics = [
+    `base=${base}`,
+    `耗时 ${Date.now() - started}ms（上限 ${timeoutMs}ms）`,
+    `已尝试 ${attempts} 次`,
+    `最后状态码=${lastStatus ?? '无响应'}`,
+    `最后错误=${lastError ?? '无'}`,
+    child.exitCode === null ? '子进程仍在运行' : `子进程已退出 code=${child.exitCode}`,
+  ].join('；');
+  throw new Error(`等待健康检查超时：${diagnostics}\n${logRef.text.slice(-4000)}`);
 }
 
 /** 启动隔离后端；env 覆盖模型配置。baseEnv 可完全替换继承的环境（用于验证未配置场景）。 */

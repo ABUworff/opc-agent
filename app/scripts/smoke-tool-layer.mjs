@@ -8,32 +8,11 @@
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { toolLayerSuites as suites } from './smoke-tool-layer-suites.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const appRoot = path.resolve(here, '..');
 const nodeArgs = ['--import', 'tsx'];
-
-const suites = [
-  ['edit', ['scripts/smoke-edit.mjs']],
-  ['sensitive', ['scripts/smoke-sensitive.mjs']],
-  ['org-chat', ['scripts/smoke-org-chat.mjs']],
-  ['departments', ['scripts/smoke-departments.mjs']],
-  ['tasks', ['scripts/smoke-tasks.mjs']],
-  ['approvals', ['scripts/smoke-approvals.mjs']],
-  ['pwsh-project', ['scripts/smoke-pwsh-project.mjs']],
-  ['wait-heartbeat', ['scripts/smoke-wait-heartbeat.mjs']],
-  ['wait-bridge', ['scripts/smoke-wait-bridge.mjs']],
-  ['run-recovery', ['scripts/smoke-run-recovery.mjs']],
-  ['platform-api', ['scripts/smoke-platform-api.mjs']],
-  ['network', ['scripts/smoke-network.mjs']],
-  ['cu-policy', ['scripts/smoke-cu-policy.mjs']],
-  ['agent-loop', ['scripts/smoke-agent-loop.mjs']],
-  ['real-model', ['scripts/smoke-real-model.mjs']],
-  ['model-config', ['scripts/smoke-model-config.mjs']],
-  ['extensions', ['scripts/smoke-extensions.mjs']],
-  ['swarm', ['scripts/smoke-swarm.mjs']],
-  ['data-root', ['--test', 'scripts/smoke-data-root.mjs']],
-];
 
 const failures = [];
 for (const [name, extra] of suites) {
