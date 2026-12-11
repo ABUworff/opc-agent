@@ -894,8 +894,14 @@
   }
 
   /* ── 弹窗 / 确认 ── */
+  /* 结构缺失就显式报错，别让 null 拖到别处炸成看不懂的 TypeError */
+  function requireEl(id, where) {
+    var el = document.getElementById(id);
+    if (!el) throw new Error(where + " 缺少必需的 #" + id + " 元素：请检查 settings/index.html");
+    return el;
+  }
   function openModal(title, bodyNode, buttons, onBtn) {
-    var scrim = $("#scrim"), modal = $("#modal");
+    var scrim = requireEl("scrim", "openModal"), modal = requireEl("modal", "openModal");
     modal.innerHTML = "";
     modal.appendChild(h("h3", null, title));
     var p = h("div");
@@ -919,8 +925,9 @@
     scrim.onclick = closeModal;
   }
   function closeModal() {
-    $("#scrim").hidden = true;
-    $("#modal").hidden = true;
+    var scrim = document.getElementById("scrim"), modal = document.getElementById("modal");
+    if (scrim) scrim.hidden = true;
+    if (modal) modal.hidden = true;
   }
   function confirmModal(title, text, okText, onOk) {
     openModal(title, "<p>" + text + "</p>", ["取消", okText], function (label) {
