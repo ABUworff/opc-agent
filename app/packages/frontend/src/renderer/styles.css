@@ -983,6 +983,7 @@ button.setrow:hover{background:var(--panel-2)}
 .live-kv{display:grid;grid-template-columns:64px minmax(0,1fr);gap:var(--sp-2);font-size:12px;color:var(--ink-3)}
 .live-kv code{font:11.5px/1.6 var(--mono);color:var(--ink-2);word-break:break-all}
 .live-note{font-size:12px;color:var(--ink-2)}
+.live-more{padding:var(--sp-2) var(--sp-3);border:1px solid var(--line-2);border-radius:var(--r-s);background:var(--panel-2)}
 .live-warn{font-size:12px;color:var(--amber-ink);background:var(--amber-soft);border-radius:var(--r-xs);padding:var(--sp-1) var(--sp-2)}
 .live-card[data-review="rejected"]{border-left:3px solid var(--seal)}
 .live-card[data-review="pending"]{border-left:3px solid var(--amber)}

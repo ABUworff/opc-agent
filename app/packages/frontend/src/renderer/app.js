@@ -205,39 +205,45 @@
     if (LIVE.body === 'error') {
       return head + liveStateHtml('error', '产物与复核读取失败', LIVE.bodyError.message, { retry: true, detail: LIVE.bodyError.code });
     }
-    var cards = liveCards();
+    var art = liveArtifacts(), cards = art.cards;
     if (!cards.length) {
       return head + liveStateHtml('empty-session', '这个会话还没有产物。', '部门链没跑完或产物还没落盘；跑完一次真实演习后这里会出现产物卡片与复核状态。', { retry: true });
     }
-    return head + '<div class="live-cards">' + cards.map(liveCardHtml).join('') + '</div>';
+    /* 卡片数严格等于接口返回的产物条数；只在复核记录里的早前产物单独说明，不混成卡片 */
+    var extra = art.extra
+      ? '<div class="live-note live-more" data-live-extra="' + art.extra + '">另有 ' + art.extra + ' 份早前产物只在复核记录里（右上「真实工作区」可逐条复核）</div>'
+      : '';
+    return head + extra + '<div class="live-cards">' + cards.map(liveCardHtml).join('') + '</div>';
   }
-  /* 产物清单（manifest.files）与复核行按产物路径合并：一份产物一张卡，状态取复核状态。
-     复核行的 item_key 是「派活 seq + task_index」，和清单里的 type 不同名，所以不能按 key 配。 */
   function liveBase(p) { return String(p || '').split(/[\\/]/).pop() || ''; }
   function liveNorm(p) { return String(p || '').replace(/\\/g, '/').toLowerCase(); }
-  function liveCards() {
-    var files = liveRowsOf(LIVE.files).map(function (f) {
-      return {
-        path: String(f.path || ''), type: String(f.type || ''),
-        bytes: Number(f.bytes) || 0, missing: !!f.missing, review: null
-      };
+  /* 一张卡 = /api/artifacts 返回的一条产物（manifest.files），同一份只出一张。
+     复核状态按产物路径贴到卡上；只在复核记录里出现的早前产物不再出卡（改为一行条数说明），
+     这样主体里的卡片数永远等于接口返回的产物条数。 */
+  function liveArtifacts() {
+    var cards = [], byPath = {};
+    liveRowsOf(LIVE.files).forEach(function (f) {
+      var path = String(f.path || '');
+      var key = liveNorm(path) || ('file:' + String(f.type || ''));
+      if (byPath[key]) return;
+      var c = { key: key, path: path, type: String(f.type || ''), bytes: Number(f.bytes) || 0, missing: !!f.missing, review: null };
+      byPath[key] = c;
+      cards.push(c);
     });
-    var byPath = {};
-    files.forEach(function (c) { if (c.path) byPath[liveNorm(c.path)] = c; });
-    var extra = [];
+    var extraKeys = {}, extra = 0;
     liveRowsOf(LIVE.reviews).forEach(function (r) {
-      if (!r || !r.item_key) return;
+      if (!r) return;
       var path = String(r.artifact_path || '');
       var hit = byPath[liveNorm(path)] || null;
       if (!hit) {
         var base = liveBase(path);
-        for (var i = 0; i < files.length && !hit; i++) if (base && liveBase(files[i].path) === base) hit = files[i];
+        for (var i = 0; i < cards.length && !hit; i++) if (base && liveBase(cards[i].path) === base) hit = cards[i];
       }
-      if (hit) { hit.review = r; if (!hit.path) hit.path = path; return; }
-      /* 清单丢了（重启后没有 manifest）但复核记录还在：这一份仍然出卡 */
-      extra.push({ path: path, type: String(r.item_key), bytes: 0, missing: false, review: r });
+      if (hit) { if (!hit.review) hit.review = r; return; }
+      extraKeys[liveNorm(path) || ('review:' + String(r.item_key || ''))] = 1;
+      extra = Object.keys(extraKeys).length;
     });
-    return files.concat(extra);
+    return { cards: cards, extra: extra };
   }
   function liveCardHtml(c) {
     var rv = c.review;
