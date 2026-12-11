@@ -68,6 +68,7 @@
 | `app/packages/frontend/src/renderer/assets/brand/*`（favicon.svg/ico/png、logo 变体 5） | 由上述 SVG 光栅化派生 |
 | `app/packages/frontend/src/renderer/icons.js` | 自绘 SVG sprite（OWNER 哥特图标集） |
 | `app/packages/frontend/src/renderer/{app.js,data.js,office3d.js,styles.css,platform.css,platform.js}`、`settings/**` | 本项目自写 |
+| `office-floor.svg`（`app/packages/frontend/src/renderer/assets/`、`design/demo/assets/`、`design/demos/v4-refined/assets/`） | 办公室平面底图为**项目自绘** SVG，手写几何，不含位图、不含生成器元数据 |
 | `design/**`（`前端设计方案.md`、`demos/**`） | 本项目自绘 / 自写 |
 | `app/packages/frontend/src/renderer/vendor/three.min.js`、`design/demos/v4-refined/vendor/three.min.js` | Three.js r150+ UMD 构建，**MIT**，`Copyright 2010-2023 Three.js Authors`；文件头 SPDX 注释保留。注意：`three` 未写入任何 `package.json`，属手工 vendored 依赖 |
 
@@ -80,13 +81,12 @@
 | `app/assets/brand/exports/**`、`app/assets/brand/preview/**` | `tools/*.cjs` 重新生成的构建产物（部分派生自上述轮廓位图） |
 | 字体轮廓导出脚本（`outline_text.py`、`build-gothic-variants.cjs`） | 直接读取系统字体、产出不可再分发轮廓，**已从仓库删除**；需要时须自备字体在本地重建 `outline.json`。`tools/finalize-brand.cjs` 检测到该文件缺失时会报错退出，不再自动生成 |
 
-### 3.3 已知风险：office-floor.jpg（v0.3.1 替换）
+### 3.3 办公室平面底图（v0.3.1 已替换为自绘）
 
-`app/packages/frontend/src/renderer/assets/office-floor.jpg`（以及旧 demo 的两份副本）为 **MiniMax AI（海螺）生成图**，EXIF 内嵌 AIGC 隐式标识（`ContentProducer=MiniMax AI`）。
+办公室平面底图为**项目自绘** SVG（`office-floor.svg`），手写几何，无位图、无外部引用、不含任何 AI 生成器元数据或 AIGC 标识，随本仓库以 MIT 授权分发。
 
-- 依《人工智能生成合成内容标识办法》，该隐式标识**不得删除、篡改或伪造**，当前文件按原字节保留。
-- **再分发权未核实**（本机无 MiniMax 用户协议文本）。本仓库以 MIT 授权，但**不对此图片主张任何授权**；如果你是权利人并认为此处分发不当，请开 issue，我们会立即移除。
-- 已排定 **v0.3.1 替换为自绘平面图**（方案与方向稿已完成），届时该图会从仓库与安装包中移除。
+- v0.3.0 及更早版本使用 `office-floor.jpg`（MiniMax AI 生成图，EXIF 内嵌 AIGC 隐式标识，再分发权未核实）。该图已在 v0.3.1 从仓库与安装包中移除，五份副本（生产 assets、renderer 根、public、旧 demo 两份）均已删除或替换为同一份 SVG。
+- 若你是该图片的权利人并认为历史版本的分发不当，请开 issue，我们会配合处理。
 
 ---
 
@@ -106,4 +106,4 @@
 | 各依赖版权行与许可声明 | 各依赖包 | 随包 `LICENSE`（含 `app/release/opc-agent/node_modules/**`） |
 | Apache-2.0 声明（`drizzle-orm`） | 本项目 | 本文件 §1 + 发布物内该包 `LICENSE` |
 | OFL 全文与 RFN 声明 | 本项目 | `app/assets/brand/fonts/*-OFL.txt` + 本文件 §2 |
-| AIGC 隐式标识保留 | 本项目 | 原图 EXIF 保持不变（§3.3） |
+| 办公室底图无 AIGC 声明义务 | 本项目 | 底图为自绘 SVG，不含 AIGC 标识（§3.1、§3.3） |

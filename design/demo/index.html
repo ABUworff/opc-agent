@@ -1161,7 +1161,7 @@ ul{padding-left:16px}
       '<p class="setgroup__sub">设计演示 · v0.1 · 示例数据</p>' +
       '<dl class="kv"><dt>应用</dt><dd>Owner · 一人公司预置员工工作台</dd>' +
       '<dt>数据</dt><dd>全部为示例数据（含拟真昵称），演示前请替换</dd>' +
-      '<dt>底图</dt><dd>办公室底图由图像模型生成；换图必须重新标定工位坐标</dd>' +
+      '<dt>底图</dt><dd>底图为自绘平面图；工位坐标按百分比钉在底图上</dd>' +
       '<dt>边界</dt><dd>不提供技能 / 工作流 / 提示词配置；不提供一键群发与定时自动发</dd></dl>' +
       '<ul class="rules">' +
       '<li><b>部门是标签，不是汇报线</b>没有主管 agent。员工之间共享一份数据、互不调用。</li>' +
@@ -1225,7 +1225,7 @@ ul{padding-left:16px}
     var c = counts();
     var on = DESKS.filter(function (d) { return d.status === 'on'; }).length;
     var h = '<div class="office"><div class="stage"><div class="stage__title">办公室 · ' + on + ' 人在岗 / ' + DESKS.length + ' 个工位</div><div class="floor">' +
-      '<img src="assets/office-floor.jpg" alt="办公室平面：六个工位，两人在岗">';
+      '<img src="assets/office-floor.svg" alt="办公室平面：六个工位，两人在岗">';
     DESKS.forEach(function (d) {
       var isOn = d.status === 'on';
       var cls = 'desk ' + (isOn ? 'desk--on' : 'desk--empty');

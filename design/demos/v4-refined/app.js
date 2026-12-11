@@ -1351,7 +1351,7 @@
       '</div></section>';
     h += '<section class="setgroup"><h2>关于 Owner</h2>' +
       '<dl class="kv"><dt>应用</dt><dd>Owner · 一人公司预置员工工作台 · v4 精修版</dd>' +
-      '<dt>底图</dt><dd>办公室底图由图像模型生成；换图必须重新标定工位坐标</dd></dl>' +
+      '<dt>底图</dt><dd>底图为自绘平面图；工位坐标按百分比钉在底图上</dd></dl>' +
       '<ul class="rules">' +
       '<li><b>批准 ≠ 发出</b>批准只是把产出放进待发清单；发出这一步由你自己点。</li>' +
       '<li><b>待拍板时发布工具不挂载</b>挂上了也不代发，系统不会替你对外动作。</li>' +
@@ -1510,7 +1510,7 @@
       (is3d ? '<span class="o3d-hint">立体版按部门分区重排，和平面底图的排布不同</span>' : '') +
       '</div>' +
       (is3d ? '<div class="o3d" id="office3d"></div>'
-        : '<div class="floor"><img src="assets/office-floor.jpg" alt="办公室平面底图">' +
+        : '<div class="floor"><img src="assets/office-floor.svg" alt="办公室平面底图">' +
           D.desks.map(deskHtml).join('') + '</div>') +
       '</div>' + officeDockHtml() + '</div>';
   }

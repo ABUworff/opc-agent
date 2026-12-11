@@ -55,8 +55,8 @@ for (const file of ['main.cjs', 'preload.cjs']) {
   const stat = fs.statSync(path.join(buildRoot, file));
   if (stat.size < 1000) throw new Error(`${file} 构建结果异常`);
 }
-if (!fs.existsSync(path.join(rendererOut, 'assets/office-floor.jpg'))) {
-  throw new Error('renderer 静态资源 assets/office-floor.jpg 未复制');
+if (!fs.existsSync(path.join(rendererOut, 'assets/office-floor.svg'))) {
+  throw new Error('renderer 静态资源 assets/office-floor.svg 未复制');
 }
 for (const rel of ['office3d.js', 'vendor/three.min.js']) {
   if (!fs.existsSync(path.join(rendererOut, rel))) {
