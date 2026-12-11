@@ -2,38 +2,19 @@
 resolver = "2"
 members = [
   "crates/shared",
-  "crates/core",
-  "crates/workspace",
-  "crates/design",
-  "crates/context",
-  "crates/office",
-  "crates/media",
-  "crates/skills",
   "crates/cu",
-  "crates/api",
-  "crates/agent",
   "crates/mcp",
-  "crates/bin",
 ]
 
 [workspace.package]
 version = "2.0.0"
 edition = "2021"
 rust-version = "1.91"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 
 [workspace.dependencies]
 relay-shared = { path = "crates/shared" }
-relay-core = { path = "crates/core" }
-relay-workspace = { path = "crates/workspace" }
-relay-design = { path = "crates/design" }
-relay-context = { path = "crates/context" }
-relay-office = { path = "crates/office" }
-relay-media = { path = "crates/media" }
-relay-skills = { path = "crates/skills" }
 relay-cu = { path = "crates/cu" }
-relay-api = { path = "crates/api" }
-relay-agent = { path = "crates/agent" }
 relay-mcp = { path = "crates/mcp" }
 
 serde = { version = "1", features = ["derive"] }
