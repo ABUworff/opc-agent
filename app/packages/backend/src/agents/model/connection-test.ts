@@ -15,7 +15,9 @@ import { writeTrace } from '../../trace/tracer.js';
 
 /** 唯一允许发出的探测文本；改这里必须同时更新 smoke 的“无业务内容外发”断言。 */
 export const PROBE_TEXT = 'ping';
+/** 探测硬上限：输出 8 tokens（契约要求 <=16）、超时 15s（契约要求 <=15s）。 */
 const PROBE_MAX_TOKENS = 8;
+const PROBE_MAX_TIMEOUT_MS = 15_000;
 
 export interface ConnectionTestOptions {
   /** 测试前的临时覆盖：不落盘 */
@@ -83,9 +85,11 @@ export async function testModelConnection(options: ConnectionTestOptions = {}): 
     }, null, options);
   }
   const config = selection.config;
-  const timeoutMs = options.timeoutMs
-    ? Math.min(Math.max(Math.trunc(options.timeoutMs), 1_000), 120_000)
-    : config.timeoutMs;
+  // 探测超时既受调用方给的值约束，也硬性不超过 15s（预算阻断期的排障口子必须窄）。
+  const timeoutMs = Math.min(
+    Math.max(Math.trunc(options.timeoutMs ?? config.timeoutMs), 1_000),
+    PROBE_MAX_TIMEOUT_MS,
+  );
 
   const body = JSON.stringify({
     model: config.model,
@@ -109,6 +113,10 @@ export async function testModelConnection(options: ConnectionTestOptions = {}): 
       },
       body,
       timeoutMs,
+      // 唯一允许绕过预算阻断的入口：purpose 也必须同时是 connection_test，
+      // 其它路径既不传这两个字段，也无法从请求体注入。
+      skipBudgetGuard: true,
+      guardPurpose: 'connection_test',
     });
     httpStatus = res.status;
     if (res.status === 401 || res.status === 403) {

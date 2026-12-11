@@ -48,12 +48,21 @@ const PROMPT_VERSION = 'opc-model-v1';
 const MAX_INPUT_CHARS = 60_000;
 const JSON_RESPONSE_HINT = '只输出一个 JSON 对象，不要 Markdown 代码块，不要解释文字。';
 
-/** 外部可注入的 HTTP 发送器，便于用本地桩服务做真实回归。 */
+/**
+ * 外部可注入的 HTTP 发送器，便于用本地桩服务做真实回归。
+ *
+ * 预算绕过的两个字段是**窄口子**：只有连接测试（`connection-test.ts`）会传，
+ * 而且 `skipBudgetGuard` 只有在 `guardPurpose === 'connection_test'` 时才被承认
+ * （见 `budget-guard.assertModelBudgetAllows`）。内容生产/审核/Agent 运行三条路径
+ * 既不传这两个字段，也无法从请求体/外部输入里把它们带进来。
+ */
 export type HttpTransport = (options: {
   url: string;
   headers: Record<string, string>;
   body: string;
   timeoutMs: number;
+  skipBudgetGuard?: boolean;
+  guardPurpose?: 'connection_test';
 }) => Promise<{ status: number; body: string }>;
 
 /** 需要显式释放连接池的发送器（连接测试用：一次探测不能留下常驻 Agent）。 */
@@ -69,9 +78,16 @@ export function createUndiciTransport(): ClosableHttpTransport {
     headersTimeout: 120_000,
     bodyTimeout: 120_000,
   });
-  const transport: HttpTransport = async ({ url, headers, body, timeoutMs }) => {
+  const transport: HttpTransport = async ({ url, headers, body, timeoutMs, skipBudgetGuard, guardPurpose }) => {
     // 预算硬阻断：最后一道门放在发出请求之前（内容生产/审核/连接测试共用这条传输）。
-    assertModelBudgetAllows({ endpointHost: hostOf(url), purpose: 'openai-compatible' });
+    // 只有 skipBudgetGuard=true 且 purpose 恰好是 connection_test 时才允许放行（并在 guard 里留审计）。
+    assertModelBudgetAllows({
+      endpointHost: hostOf(url),
+      purpose: guardPurpose === 'connection_test' ? 'connection_test' : 'openai-compatible',
+      skipBudgetGuard: skipBudgetGuard === true,
+      // 只有走排障口子时才解析请求体里的 max_tokens（给审计留“口子有多窄”的证据）。
+      probe: skipBudgetGuard === true ? { maxOutputTokens: probeMaxTokensOf(body), timeoutMs } : undefined,
+    });
     const res = await request(url, {
       method: 'POST',
       headers: { ...headers, 'content-length': String(Buffer.byteLength(body)) },
@@ -485,6 +501,17 @@ function canonicalJson(value: unknown): string {
 }
 
 export { ModelCallError };
+
+/** 探测请求体里的 max_tokens（审计用）；解析失败返回 null。 */
+function probeMaxTokensOf(body: string): number | null {
+  try {
+    const parsed = JSON.parse(body) as { max_tokens?: unknown };
+    return typeof parsed.max_tokens === 'number' && Number.isFinite(parsed.max_tokens)
+      ? Math.trunc(parsed.max_tokens) : null;
+  } catch {
+    return null;
+  }
+}
 
 /** 只从 URL 取主机（含端口），失败返回 null：审计里不落完整地址/查询串。 */
 function hostOf(url: string): string | null {

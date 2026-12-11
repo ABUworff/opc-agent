@@ -123,6 +123,12 @@ preload 交给 renderer，写请求放在 `x-opc-local-token` 头。进程重启
   不发任何远程请求、也不静默降级成 fake（降级会让人以为还在跑）。
   - 阻断位置：模型 HTTP 传输层（`agents/model/openai-compatible.ts` 与 `runtime/agent-model.ts`），
     所以内容生产、审核、Agent 运行、设置页「测试连接」四条路径都被同一处拦住；
+  - **唯一窄口子（owner 拍板）**：阻断期仍允许 `POST /api/model/test` 做排障探测，条件是
+    `skipBudgetGuard === true` **且** `guardPurpose === 'connection_test'` 同时成立（缺一即拒绝，fail-closed）；
+    该路径强制只发固定文本 `ping`、`max_tokens ≤ 16`、超时 `≤ 15s`，且每次放行都写
+    `audit_log.action='model.call.blocked_bypass'`（含已用/上限/用途/端点主机/探测上限）+
+    `platform_events.model.call.blocked_bypass`；`budgetBlocked` 保持 true，说明里注明
+    「测试连接为排障用途，不计入正常调用」。内容生产/审核/Agent 运行**没有**这个开关（`runtime/agent-model.ts` 里根本不带该字段）；
   - 每次阻断写一条 `audit_log`（`action=model.call.blocked`，含已用/上限/单价/tokens/端点主机，不含密钥）
     与一条 `platform_events.model.call.blocked`；
   - 状态里 `budgetBlocked=true`，`budgetNote` 给出「已用 X / 上限 Y」与解除方式（调高上限或清空单价）；

@@ -716,13 +716,61 @@ try {
     assert.match(String(guardError && guardError.message), /^E_BUDGET_EXHAUSTED/, `错误码必须是 E_BUDGET_EXHAUSTED：${guardError && guardError.message}`);
     assert.equal(stub.requests.length, before, '被阻断的调用不得发出任何远程请求');
 
-    // 连接测试同样被拦住（transport 在发请求前拒绝）。
-    const blockedProbe = await request('POST', '/api/model/test', { withToken: true, body: {} });
-    assert.equal(blockedProbe.status, 200);
-    assert.equal(blockedProbe.body.ok, false);
-    assert.equal(blockedProbe.body.errorCode, 'E_BUDGET_EXHAUSTED', JSON.stringify(blockedProbe.body));
-    assert.match(String(blockedProbe.body.errorMessage), /预算已用尽/, '要带可读原因');
-    assert.equal(stub.requests.length, before, '被阻断的测试连接也不得发请求');
+    // 窄口子（owner 拍板）：阻断期只放行「测试连接」，而且只发固定短文本、输出 <=16 tokens、超时 <=15s。
+    const beforeProbe = stub.requests.length;
+    // 故意传一个超大的 timeoutMs（120s），验证会被夹到 15s 上限（审计里能看到实际值）。
+    const bypassProbe = await request('POST', '/api/model/test', { withToken: true, body: { timeoutMs: 120000 } });
+    assert.equal(bypassProbe.status, 200, buildDebug(bypassProbe));
+    assert.equal(bypassProbe.body.ok, true, `阻断期测试连接应被放行：${JSON.stringify(bypassProbe.body)}`);
+    assert.equal(bypassProbe.body.httpStatus, 200);
+    assert.equal(stub.requests.length, beforeProbe + 1, '排障探测只允许发出 1 次请求');
+    const probeReq = stub.requests.at(-1);
+    assert.deepEqual(probeReq.body.messages, [{ role: 'user', content: 'ping' }], '只发固定探测文本，不带业务内容');
+    assert.ok(Number(probeReq.body.max_tokens) <= 16, `探测输出必须 <=16 tokens：${probeReq.body.max_tokens}`);
+    assert.equal(probeReq.body.max_tokens, 8);
+    assert.equal(JSON.stringify(probeReq.body).includes(API_KEY), false);
+
+    // 同一窗口、同一传输：内容生产仍然被拒（口子只开在测试连接这一条路径上）。
+    let stillBlocked = null;
+    try {
+      await modelIndex.activeModel().adapter.generatePlan('预算测试客户', '小红书', '阻断期内容生产必须仍被拒');
+    } catch (err) {
+      stillBlocked = err;
+    }
+    assert.ok(stillBlocked, '放行探测不得顺带放行内容生产');
+    assert.match(String(stillBlocked && stillBlocked.message), /^E_BUDGET_EXHAUSTED/);
+    assert.equal(stub.requests.length, beforeProbe + 1, '被拒的内容生产不得新增远程请求');
+
+    // 状态口径：阻断照旧，说明里加“测试连接为排障用途，不计入正常调用”。
+    const stillBlockedStatus = await getStatus();
+    assert.equal(stillBlockedStatus.budgetBlocked, true, '放行探测不改变 budgetBlocked');
+    assert.match(String(stillBlockedStatus.budgetNote), /排障用途/, '说明要写清测试连接是排障用途');
+
+    // 绕过也必须可审计：model.call.blocked_bypass（含已用/上限/用途/端点主机/探测上限）。
+    const bypassRows = dbmod.getDb().sqlite.prepare(
+      "SELECT action, summary, detail, risk FROM audit_log WHERE action = 'model.call.blocked_bypass'",
+    ).all();
+    assert.ok(bypassRows.length >= 1, '每次绕过都要留审计');
+    const bypassDetail = JSON.parse(String(bypassRows.at(-1).detail));
+    assert.equal(bypassDetail.purpose, 'connection_test');
+    assert.equal(bypassDetail.used_cny, 2.5);
+    assert.equal(bypassDetail.limit_cny, 1);
+    assert.equal(bypassDetail.probe_max_output_tokens, 8, '审计要记探测输出上限');
+    assert.ok(bypassDetail.probe_timeout_ms <= 15000, `探测超时必须 <=15s：${bypassDetail.probe_timeout_ms}`);
+    assert.equal(bypassDetail.probe_timeout_ms, 15000, '调用方传 120s 也应被夹到 15s 上限');
+    assert.equal(bypassDetail.endpoint_host, `127.0.0.1:${stub.port}`, '审计只记主机名');
+    assert.equal(JSON.stringify(bypassRows).includes(API_KEY), false, '绕过审计不得含密钥');
+    const bypassEvents = dbmod.getDb().sqlite.prepare(
+      "SELECT payload FROM platform_events WHERE kind = 'model.call.blocked_bypass'",
+    ).all();
+    assert.ok(bypassEvents.length >= 1, '绕过也要有平台事件');
+
+    // 静态防线：Agent 运行那条 transport 里根本没有跳过字段；放行条件必须同时看 purpose。
+    const agentModelSrc = fs.readFileSync(path.join(appRoot, 'packages/backend/src/runtime/agent-model.ts'), 'utf8');
+    assert.equal(agentModelSrc.includes('skipBudgetGuard'), false, 'Agent 运行路径不得携带预算跳过开关');
+    const guardSrc = fs.readFileSync(path.join(appRoot, 'packages/backend/src/agents/model/budget-guard.ts'), 'utf8');
+    assert.match(guardSrc, /skipBudgetGuard === true && context\.purpose === 'connection_test'/, '放行必须同时满足 skip 与 purpose 两个条件');
+    ok('阻断期探测放行：1 次 ≤16 tokens 的固定文本 + 审计/事件；内容生产仍被拒');
 
     // 审计：一条 audit_log + 一条平台事件，且不含密钥与正文。
     const auditRows = dbmod.getDb().sqlite.prepare(
@@ -909,7 +957,7 @@ try {
       realModel: true, semanticJudgement: true, hasKey: true, egressAck: true,
       degradeReason: null, budgetLimitCny: 1, pricePer1kTokensCny: 12.5,
       budgetUsedCny: 2.5, budgetUsedTokens: 200, budgetBlocked: true,
-      budgetNote: '预算已用尽，模型调用被阻断：当日已用 2.50 元 / 上限 1.00 元。解除方式：调高或清空预算上限，或清空单价。',
+      budgetNote: '预算已用尽，模型调用被阻断：当日已用 2.50 元 / 上限 1.00 元。解除方式：调高或清空预算上限，或清空单价。测试连接为排障用途，不计入正常调用。',
     };
     canned.test = { ok: false, latencyMs: 0, errorCode: 'E_BUDGET_EXHAUSTED', errorMessage: '预算已用尽，模型调用被阻断', httpStatus: null };
     root.querySelectorAll('button').filter((b) => b.textContent === '重新读取')[0].dispatch('click');
@@ -918,6 +966,8 @@ try {
     assert.match(fakeText(root), /预算已阻断/, '状态胶囊要显示“预算已阻断”');
     assert.match(fakeText(root), /预算已用尽，模型调用被阻断/, '要说明调用被阻断');
     assert.match(fakeText(root), /调高或清空预算上限/, '要给出解除方式');
+    assert.match(fakeText(root), /排障用途/, '要说明测试连接是排障用途（阻断期唯一口子）');
+    assert.match(fakeText(root), /测试连接」仍可用于排障/, '要告诉用户阻断期还能怎么排障');
     root.querySelectorAll('button').filter((b) => b.textContent === '测试连接')[0].dispatch('click');
     await new Promise((r) => setTimeout(r, 10));
     assert.match(fakeText(root), /E_BUDGET_EXHAUSTED|预算已用尽，模型调用被阻断/, '测试被预算拦住时要显示阻断原因');

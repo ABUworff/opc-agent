@@ -166,8 +166,9 @@
       }
       if (status.budgetBlocked) {
         var bn = h("div", "row-note error");
-        bn.textContent = "预算已用尽，模型调用被阻断（E_BUDGET_EXHAUSTED）—— " + (status.budgetNote || "")
-          + " 解除方式：调高或清空预算上限，或清空单价（停止按人民币计量）。";
+        // 阻断期只放行“测试连接”这一个排障口子：提示要同时说清“别的内容调用被拦”和“还能怎么排障”。
+        bn.textContent = "预算已用尽，内容调用被阻断（E_BUDGET_EXHAUSTED）—— " + (status.budgetNote || "")
+          + " 「测试连接」仍可用于排障：只发固定短文本 ping、输出 ≤16 tokens、超时 ≤15s，且会留审计。";
         panel.appendChild(bn);
       }
       if (status.degradeReason) {
