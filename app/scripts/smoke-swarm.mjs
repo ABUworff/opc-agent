@@ -40,6 +40,7 @@ const { createSession } = await import(moduleUrl('session/session.ts'));
 const { decideApproval } = await import(moduleUrl('approvals/approval-service.ts'));
 const { HARD_LIMITS } = await import('@opc-agent/shared');
 const loop = await import(moduleUrl('runtime/agent-loop.ts'));
+const swarmService = await import(moduleUrl('swarm/service.ts'));
 
 let passed = 0;
 const failures = [];
@@ -810,6 +811,152 @@ async function main() {
     `).get(TENANT);
     assert.ok(failed?.error, '缺少失败 trace');
     assert.match(String(failed.error), /^E_[A-Z_]+:/);
+  });
+
+  /* ------------------------------------------------------------------ *
+   * 归档时机回归（缺陷：归档只看 swarm 终态 → 成员 run 未终态就被回收）
+   * 这四条都走真实 reconcile / recoverRuns / executeRun；只有「时序」用 SQL 造出来，
+   * 因为该缺陷本身就是一个时序窗口，没有 API 能在窗口内停住。
+   * ------------------------------------------------------------------ */
+
+  await group('归档等成员运行终态：终态 swarm 里仍在跑的成员不被误归档，run 终态后收敛', async () => {
+    const spawned = await good('swarm_spawn', {
+      goal: '归档时机回归',
+      members: [
+        { name: 'archive-a', task: '[slow] 归档用例成员 A' },
+        { name: 'archive-b', task: '[slow] 归档用例成员 B' },
+      ],
+    });
+    const swarmId = spawned.swarm_id;
+    const memberA = spawned.members.find((member) => member.name === 'archive-a');
+    const memberB = spawned.members.find((member) => member.name === 'archive-b');
+    assert.ok(memberA?.run_id && memberB?.run_id, '两名成员都必须有真实 run');
+
+    await waitUntil(() => {
+      const rows = memberRunRows(swarmId);
+      return rows.length === 2 && rows.every((row) => row.status === 'running');
+    }, 10_000, '归档用例两个成员运行进入 running');
+
+    const canceled = await good('swarm_cancel', { swarm_id: swarmId, reason: '归档时机回归用例' });
+    assert.equal(canceled.status, 'canceled');
+    // 等在场 executeRun 真的落到取消终态：否则它稍后的 saveState 会覆盖下面造出来的时序。
+    await waitUntil(() => memberRunRows(swarmId).every((row) => row.status === 'canceled'), 10_000, '两个成员运行落到 canceled');
+    await sleep(700);
+
+    // 造时序：member-a 的 run 回到未终态（真实系统的来源是并发恢复/重投把它重新拉起来），
+    // 并把两个成员的归档复位 —— archived_at IS NULL 是归档 UPDATE 的门槛，不复位就分不出成败。
+    sql().prepare("UPDATE agent_runs SET status = 'waiting_approval', finished_at = NULL WHERE id = ? AND tenant_id = ?")
+      .run(memberA.run_id, TENANT);
+    for (const member of [memberA, memberB]) {
+      sql().prepare("UPDATE agents SET archived_at = NULL, status = 'active' WHERE id = ? AND tenant_id = ?")
+        .run(member.agent_id, TENANT);
+    }
+
+    // 真实 reconcile 入口：swarm 已终态，一个成员 run 未终态、另一个已终态。
+    const status = await good('swarm_status', { swarm_id: swarmId });
+    assert.equal(status.status, 'canceled', 'swarm 仍应是终态');
+    const rowA = sql().prepare('SELECT archived_at, status FROM agents WHERE id = ? AND tenant_id = ?')
+      .get(memberA.agent_id, TENANT);
+    const rowB = sql().prepare('SELECT archived_at, status FROM agents WHERE id = ? AND tenant_id = ?')
+      .get(memberB.agent_id, TENANT);
+    assert.equal(rowA.archived_at, null, '成员运行未终态时不得归档该成员 Agent（主修核心断言）');
+    assert.equal(rowA.status, 'active', '未归档的成员 Agent 应保持 active');
+    assert.ok(rowB.archived_at, '同一 swarm 里 run 已终态的成员必须被归档（判据不能把归档整体关掉）');
+
+    // 收敛：运行真正终态后，启动恢复入口把延后的归档补齐（不依赖有人再 poll 这个 swarm）。
+    sql().prepare("UPDATE agent_runs SET status = 'completed', finished_at = ? WHERE id = ? AND tenant_id = ?")
+      .run(new Date().toISOString(), memberA.run_id, TENANT);
+    swarmService.recoverSwarms();
+    const convergedA = sql().prepare('SELECT archived_at FROM agents WHERE id = ? AND tenant_id = ?')
+      .get(memberA.agent_id, TENANT);
+    assert.ok(convergedA.archived_at, '运行终态后延后的归档必须由 recoverSwarms 补齐');
+    state.archiveMemberA = memberA;
+    state.archiveMemberB = memberB;
+  });
+
+  await group('恢复路径区分「运行坏了」与「Agent 被回收」：得到 E_RUN_AGENT_ARCHIVED', async () => {
+    const memberAgentId = state.archiveMemberA.agent_id;
+    const agentRow = sql().prepare('SELECT archived_at FROM agents WHERE id = ? AND tenant_id = ?')
+      .get(memberAgentId, TENANT);
+    assert.ok(agentRow.archived_at, '用例前提：成员 Agent 已随 Swarm 归档');
+
+    // 造数：已归档 Agent + 仍 waiting_approval 的 run + 已批准的审批（照实复现归档与 run 解耦）。
+    const sessionId = createSession(TENANT).session_id;
+    const runId = `run_archived_orphan_${RUN}`;
+    const at = new Date().toISOString();
+    const runState = {
+      run_id: runId, status: 'waiting_approval', turn: 1,
+      messages: [{ role: 'user', content: '需要审批的动作' }], pending_approvals: [],
+    };
+    sql().prepare(`
+      INSERT INTO agent_runs (id,tenant_id,agent_id,session_id,status,input,state,turn,max_turns,budget,created_at,updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+    `).run(runId, TENANT, memberAgentId, sessionId, 'waiting_approval', JSON.stringify({ seeded: true }),
+      JSON.stringify(runState), 1, 6, 1_000, at, at);
+    sql().prepare(`
+      INSERT INTO approvals (id,tenant_id,agent_id,session_id,run_id,action,action_key,action_hash,summary,payload,risk,
+        status,requested_at,expires_at,execution_status)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    `).run(`approval_archived_orphan_${RUN}`, TENANT, memberAgentId, sessionId, runId, 'swarm_cancel',
+      'k-archived-orphan', 'h-archived-orphan', '归档成员上的孤立审批', '{}', 'high', 'approved', at,
+      new Date(Date.now() + 1_800_000).toISOString(), 'not_started');
+
+    const recovery = await loop.recoverRuns();
+    const entry = recovery.runs.find((item) => item.run_id === runId);
+    assert.ok(entry, `recoverRuns 必须覆盖到该 run：${JSON.stringify(recovery.runs.slice(-3))}`);
+    assert.equal(entry.action, 'failed');
+    assert.equal(entry.code, 'E_RUN_AGENT_ARCHIVED', `归档语义必须有专门错误码：${JSON.stringify(entry)}`);
+    assert.match(String(entry.message), /归档/);
+    assert.match(String(entry.message), /重新派生成员/);
+    const runRow = sql().prepare('SELECT status, error FROM agent_runs WHERE id = ? AND tenant_id = ?').get(runId, TENANT);
+    assert.equal(runRow.status, 'failed');
+    assert.match(String(runRow.error), /^E_RUN_AGENT_ARCHIVED:/, `库里的错误码也要改成归档语义：${runRow.error}`);
+    assert.doesNotMatch(String(runRow.error), /E_AGENT_NOT_FOUND/, '不得再把归档写成笼统的 Agent 不存在');
+    assert.equal(recovery.errors, 0,
+      `归档不应被计成恢复异常：${JSON.stringify(recovery.runs.filter((item) => item.action === 'error'))}`);
+  });
+
+  await group('归档同时把 Agent status 置为 archived，且 archived_at 仍是权限硬门槛', async () => {
+    // 正常完成路径
+    const spawned = await good('swarm_spawn', oneMember('状态对齐任务', 'status-align'));
+    const waited = await good('swarm_wait', { swarm_id: spawned.swarm_id, wait_ms: 15_000 });
+    assert.equal(waited.status, 'completed');
+    const completedMember = sql().prepare('SELECT archived_at, status FROM agents WHERE id = ? AND tenant_id = ?')
+      .get(spawned.members[0].agent_id, TENANT);
+    assert.ok(completedMember.archived_at, '正常完成后成员 Agent 必须归档');
+    assert.equal(completedMember.status, 'archived', `归档后 status 必须是 archived，实际 ${completedMember.status}`);
+    // 取消路径同样对齐（用上一条用例里真实取消出来的成员）
+    const canceledMember = sql().prepare('SELECT archived_at, status FROM agents WHERE id = ? AND tenant_id = ?')
+      .get(state.archiveMemberA.agent_id, TENANT);
+    assert.ok(canceledMember.archived_at, '取消后成员 Agent 必须归档');
+    assert.equal(canceledMember.status, 'archived', `取消归档后 status 必须是 archived，实际 ${canceledMember.status}`);
+    // 归档语义没有被放宽：archived_at 仍是 authenticateAgent 的硬门槛
+    await assert.rejects(
+      () => loop.startAgentRun({ tenantId: TENANT, agentId: spawned.members[0].agent_id, input: '归档后还想跑' }),
+      /E_AGENT_NOT_FOUND/,
+    );
+  });
+
+  await group('executeRun 终态早退：返回的 state.status 与 DB 的 status 一致', async () => {
+    // 真实来源：swarm_cancel 用条件 UPDATE 把 run 直接置 canceled，state 文本却仍写着 waiting_approval。
+    const at = new Date().toISOString();
+    const runId = `run_status_align_${RUN}`;
+    const staleState = {
+      run_id: runId, status: 'waiting_approval', turn: 1,
+      messages: [{ role: 'user', content: '被取消悬挂的运行' }], pending_approvals: [],
+    };
+    sql().prepare(`
+      INSERT INTO agent_runs (id,tenant_id,agent_id,session_id,status,input,state,turn,max_turns,budget,created_at,updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+    `).run(runId, TENANT, A, PARENT_SESSION, 'canceled', JSON.stringify({ seeded: true }), JSON.stringify(staleState),
+      1, 6, 1_000, at, at);
+
+    const rowStatus = sql().prepare('SELECT status FROM agent_runs WHERE id = ? AND tenant_id = ?').get(runId, TENANT).status;
+    assert.equal(rowStatus, 'canceled');
+    const early = await loop.executeRun(runId);
+    assert.equal(early.status, rowStatus, `早退返回的 state.status 必须与 DB 对齐，实际 ${early.status} vs ${rowStatus}`);
+    const after = sql().prepare('SELECT status FROM agent_runs WHERE id = ? AND tenant_id = ?').get(runId, TENANT).status;
+    assert.equal(after, early.status, '早退不得改动 DB 状态');
   });
 
   if (failures.length) {
