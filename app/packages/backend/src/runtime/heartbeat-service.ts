@@ -161,12 +161,23 @@ export interface MinuteWindow { start: number; end: number; raw: string }
 const LEGACY_CLAIM_PREFIX = 'E_HEARTBEAT_RUNNING:';
 /** claim 有效期；超过它未释放即视为崩溃遗留，由下一个 tick 回收。 */
 export const HEARTBEAT_CLAIM_TTL_MS = HARD_LIMITS.maxRunDurationMs;
+/**
+ * 单个心跳 trigger 的执行上限，必须小于 claim 有效期：
+ * 一个永不 resolve 的 trigger 会让 tick 永不结束（旧实现里 `if (schedulerTick) return;`
+ * 于是永久卡住，其它心跳零日志、零审计），所以必须在 claim 被回收之前就判超时并释放。
+ */
+export const HEARTBEAT_TRIGGER_TIMEOUT_MS = 5 * 60_000;
 const MAX_ACTION = 4000;
 const MAX_WINDOWS = 24;
 let trigger: HeartbeatTrigger | null = null;
 let scheduler: NodeJS.Timeout | null = null;
 let schedulerTick: Promise<TickSummary> | null = null;
+let schedulerTickStartedAt = 0;
+let schedulerSkips = 0;
+let schedulerLastError: string | null = null;
 let holderId: string | null = null;
+/** busy 分支已告警过的 claim 令牌（同一令牌只写一次审计/事件）。 */
+const busyNotified = new Set<string>();
 
 function fail(code: string, message: string): never {
   throw new Error(`${code}: ${message}`);
@@ -660,6 +671,12 @@ export interface HeartbeatTickOptions {
   utcOffsetMinutes?: number;
   /** 认领持有者标识；默认本进程标识。仅供确定性测试/多进程部署显式区分使用。 */
   holder?: string;
+  /**
+   * 单个心跳 trigger 的超时（ms）；默认 HEARTBEAT_TRIGGER_TIMEOUT_MS。
+   * 传 0 表示不设超时——只给「模拟进程崩溃」的测试用（挂住的 trigger 不留任何定时器，
+   * 进程照常能退出），生产路径永远带超时。
+   */
+  triggerTimeoutMs?: number;
 }
 
 function nextCycle(row: HeartbeatRow, now: number): string {
@@ -719,12 +736,22 @@ export interface ClaimRecovery {
   expired_for_ms: number;
 }
 
+export interface ReclaimOptions {
+  /**
+   * 启动恢复用：即使 phase='started'（崩溃发生在触发前）也直接丢弃该周期、把 next 推到下一周期。
+   * 目的只有一个——**重启不能进入崩溃循环**：否则「claim 不识别 + next_run_at 仍在过去」
+   * 会让后端每次启动都立刻重跑同一个周期、再崩、再重启。
+   */
+  dropCycle?: boolean;
+}
+
 /**
  * 回收已过期的 claim 并写一条审计事件（谁回收的、原持有者、超时时长、周期、阶段）。
  *
  * 幂等约定：phase='triggered' 说明该周期已经触发过（崩溃发生在触发之后），
  * 回收只结算该周期——runs+1、next_run_at 前进一个周期——**绝不再次触发**。
- * phase='started'（崩溃发生在触发之前）才允许本周期重新触发一次。
+ * phase='started'（崩溃发生在触发之前）才允许本周期重新触发一次；
+ * 但启动恢复（dropCycle）一律丢弃该周期，避免崩溃循环。
  * 条件 UPDATE 用 token+expires_at+phase 做 CAS，并发 tick 只有一个能真正回收。
  */
 function reclaimExpiredClaim(
@@ -732,13 +759,18 @@ function reclaimExpiredClaim(
   claim: HeartbeatClaim,
   now: number,
   holder: string,
+  options: ReclaimOptions = {},
 ): ClaimRecovery {
   const at = iso(now);
-  const retrigger = claim.phase !== 'triggered';
+  // 该周期是否真的触发过：只有 phase='triggered' 才算已消费（runs 记一次）。
+  const triggered = claim.phase === 'triggered';
+  const retrigger = !options.dropCycle && !triggered;
+  const cycleDropped = Boolean(options.dropCycle) && !triggered;
   const expiredFor = Math.max(0, now - Date.parse(claim.expires_at));
+  // 回收后 next 必须落在未来（retrigger=false）——这是「重启不进崩溃循环」的关键一步。
   const next = retrigger ? row.next_run_at : nextCycle(row, now);
-  const newRuns = retrigger ? Number(row.runs) : Number(row.runs) + 1;
-  const reachedMax = !retrigger && row.max_runs !== null && newRuns >= Number(row.max_runs);
+  const newRuns = triggered ? Number(row.runs) + 1 : Number(row.runs);
+  const reachedMax = triggered && row.max_runs !== null && newRuns >= Number(row.max_runs);
   const nextEnabled = retrigger ? Number(row.enabled) : (reachedMax ? 0 : Number(row.enabled));
 
   const reclaimed = tx(() => {
@@ -774,6 +806,8 @@ function reclaimExpiredClaim(
       expired_for_ms: expiredFor,
       cycle_at: claim.cycle_at,
       retriggered: retrigger,
+      cycle_dropped: cycleDropped,
+      startup_recovery: Boolean(options.dropCycle),
       runs: newRuns,
       next_run_at: next,
       ...(claim.legacy ? { legacy_claim: true } : {}),
@@ -783,7 +817,7 @@ function reclaimExpiredClaim(
       'heartbeat.claim_recovered',
       retrigger
         ? `回收过期 claim（超时 ${Math.round(expiredFor / 1000)}s），该周期未触发过，允许补跑一次`
-        : `回收过期 claim（超时 ${Math.round(expiredFor / 1000)}s），该周期已触发过，跳过以免重复触发`,
+        : `回收过期 claim（超时 ${Math.round(expiredFor / 1000)}s），跳过该周期以免重复触发或崩溃循环`,
       detail,
       { type: 'system', id: `heartbeat-recovery:${holder}` },
     );
@@ -804,6 +838,56 @@ function reclaimExpiredClaim(
     claim,
     expired_for_ms: expiredFor,
   };
+}
+
+/**
+ * busy 分支的可观测性：同一个 claim 令牌只写一次审计与事件（否则每 30s 一条会变噪声）。
+ * 修复前 busy 分支没有任何痕迹，心跳被挂起的 tick 卡住时完全查不出来。
+ */
+function noteBusyClaim(row: HeartbeatRow, claim: HeartbeatClaim, holder: string, now: number): void {
+  const key = `${row.tenant_id}:${row.id}:${claim.token}`;
+  if (busyNotified.has(key)) return;
+  if (busyNotified.size > 500) busyNotified.clear();
+  busyNotified.add(key);
+  try {
+    tx(() => {
+      const updated = requireRow(row.tenant_id, row.id);
+      const detail = {
+        observed_by: holder,
+        claim_holder: claim.holder,
+        claim_expires_at: claim.expires_at,
+        claim_cycle_at: claim.cycle_at,
+        claim_phase: claim.phase,
+        observed_at: iso(now),
+        next_run_at: updated.next_run_at,
+      };
+      audit(updated, 'heartbeat.claim_busy', '心跳到期但 claim 仍被持有，本 tick 跳过', detail,
+        { type: 'system', id: `heartbeat-scheduler:${holder}` });
+      event(updated, 'heartbeat.claim_busy', { status: 'busy', ...detail });
+    });
+  } catch {
+    // 观测失败不能反过来影响调度判定：busy 结果照旧返回。
+  }
+}
+
+/**
+ * trigger 超时包装：超时后拒绝并返回归一化错误码，原始 promise 的结果被丢弃（不会再抛未处理拒绝）。
+ * 没有它，一个永不 resolve 的 trigger 会让整个 tick 永不结束。
+ */
+function withTriggerTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  // Infinity = 显式关闭超时（测试模拟崩溃用）：不挂定时器，挂住的 promise 不会拖住进程退出。
+  if (!Number.isFinite(timeoutMs)) return promise;
+  return new Promise<T>((resolve, reject) => {
+    // 定时器**故意不 unref**：它必须真的触发，否则「trigger 挂住 + 进程内没有别的句柄」时
+    // 定时器不会 fire（测试里就是这样空转退出）。代价是退出时最多多等 triggerTimeoutMs。
+    const timer = setTimeout(() => {
+      reject(new Error(`E_HEARTBEAT_TRIGGER_TIMEOUT: 心跳 trigger 超过 ${timeoutMs}ms 未返回，已放弃本次触发`));
+    }, timeoutMs);
+    promise.then(
+      (value) => { clearTimeout(timer); resolve(value); },
+      (err) => { clearTimeout(timer); reject(err); },
+    );
+  });
 }
 
 /** 停用只写一次：UPDATE 带 enabled = 1 守卫，并发/重复 tick 时不会重复落审计与事件。 */
@@ -892,6 +976,11 @@ export async function tickHeartbeats(
   const now = asTime(nowInput);
   const utcOffsetMinutes = options.utcOffsetMinutes;
   const holder = options.holder ?? heartbeatHolderId();
+  const requestedTimeout = options.triggerTimeoutMs ?? HEARTBEAT_TRIGGER_TIMEOUT_MS;
+  // 0 / 负数 = 不设超时（仅测试用）；否则夹在 (0, claim TTL] 之内。
+  const triggerTimeoutMs = requestedTimeout <= 0
+    ? Number.POSITIVE_INFINITY
+    : Math.min(HEARTBEAT_CLAIM_TTL_MS, Math.max(1, Math.trunc(requestedTimeout)));
   const at = iso(now);
   const rows = db().prepare(`
     SELECT * FROM heartbeats WHERE enabled = 1 AND next_run_at <= ?
@@ -907,6 +996,7 @@ export async function tickHeartbeats(
     const existingClaim = readClaim(row);
     if (existingClaim) {
       if (Date.parse(existingClaim.expires_at) > now) {
+        noteBusyClaim(row, existingClaim, holder, now);
         results.push({
           heartbeat_id: row.id, id: row.id, agent_id: row.agent_id,
           outcome: 'busy', status: 'running', changed: false,
@@ -1016,23 +1106,33 @@ export async function tickHeartbeats(
 
       let triggerResult: unknown;
       try {
-        triggerResult = await activeTrigger({ heartbeat: mapRow(row), agent, now: at });
+        triggerResult = await withTriggerTimeout(
+          Promise.resolve(activeTrigger({ heartbeat: mapRow(row), agent, now: at })),
+          triggerTimeoutMs,
+        );
       } catch (err) {
         const raw = err instanceof Error ? err.message : String(err);
         const message = redactSensitiveText(raw).slice(0, 2000);
+        const code = /^(E_[A-Z0-9_]+)/.exec(message)?.[1] ?? 'E_HEARTBEAT_TRIGGER_FAILED';
+        const timedOut = code === 'E_HEARTBEAT_TRIGGER_TIMEOUT';
         const next = nextCycle(row, now);
         releaseClaimWithError(row, claimToken, message, next, at);
         const updated = requireRow(row.tenant_id, row.id);
-        audit(updated, 'heartbeat.failed', '心跳 trigger 失败，未增加 runs', {
-          error: message.split('\n')[0].slice(0, 500), next_run_at: next,
-        });
+        // 超时与普通失败分开记：超时需要能一眼看出「trigger 挂住了」，而不是笼统的失败。
+        audit(updated, timedOut ? 'heartbeat.trigger_timeout' : 'heartbeat.failed',
+          timedOut
+            ? `心跳 trigger 超过 ${triggerTimeoutMs}ms 未返回，已放弃本次触发并释放 claim`
+            : '心跳 trigger 失败，未增加 runs',
+          { error: code, message: message.split('\n')[0].slice(0, 500), next_run_at: next });
         event(updated, 'heartbeat.failed', {
-          status: 'failed', error: message.split(':')[0], next_run_at: next,
+          status: 'failed', error: code, next_run_at: next,
+          ...(timedOut ? { trigger_timeout_ms: triggerTimeoutMs } : {}),
         });
         results.push({
           heartbeat_id: row.id, id: row.id, agent_id: row.agent_id,
           outcome: 'failed', status: 'failed', changed: true,
           runs: Number(row.runs), next_run_at: next, error: message,
+          reason: code,
         });
         continue;
       }
@@ -1079,31 +1179,50 @@ export async function tickHeartbeats(
   return summary;
 }
 
-/** 清理已过期的崩溃 claim（写审计）；存在 trigger 时立即补算一次到期心跳。 */
-export async function recoverHeartbeats(nowInput?: string | number | Date, holder?: string) {
+/**
+ * 启动恢复：清理已过期的崩溃 claim（写审计），并把被跳过周期的 next 推到未来。
+ *
+ * 这里的 reclaim 带 dropCycle：**启动一律丢弃被中断的周期**，不在启动瞬间重跑。
+ * 否则「claim 已过期 + next_run_at 仍在过去」会让后端每次启动都立刻再触发同一个周期，
+ * 触发里再崩 → 再重启 → 崩溃循环，后端永远起不来。
+ * 存在 trigger 时，恢复完再补算一次到期心跳（此时 next 已在未来，不会立刻重跑）。
+ */
+export async function recoverHeartbeats(
+  nowInput?: string | number | Date,
+  holder?: string,
+  options: { triggerTimeoutMs?: number } = {},
+) {
   const now = asTime(nowInput);
   const claimant = holder ?? heartbeatHolderId();
   const rows = db().prepare(`
     SELECT * FROM heartbeats WHERE enabled = 1
   `).all() as HeartbeatRow[];
   let staleClaims = 0;
-  let retriggerable = 0;
+  let droppedCycles = 0;
+  let advancedNext = 0;
   for (const row of rows) {
     const claim = readClaim(row);
     if (!claim || Date.parse(claim.expires_at) > now) continue;
-    const recovery = reclaimExpiredClaim(row, claim, now, claimant);
+    const cycleInPast = Date.parse(row.next_run_at) <= now;
+    const recovery = reclaimExpiredClaim(row, claim, now, claimant, { dropCycle: true });
     if (!recovery.reclaimed) continue;
     staleClaims += 1;
-    if (recovery.retrigger) retriggerable += 1;
+    if (!recovery.retrigger) droppedCycles += 1;
+    if (cycleInPast && Date.parse(recovery.next_run_at) > now) advancedNext += 1;
   }
+  // 兜底：无论 claim 是否存在，只要 next_run_at 还在过去就不该在启动瞬间补跑（防崩溃循环）。
+  // 这条只在「tick 未注册 trigger」时生效：有 trigger 时由 tick 自己按周期推进。
   const due = Number((db().prepare(`
     SELECT COUNT(*) AS n FROM heartbeats WHERE enabled = 1 AND next_run_at <= ?
   `).get(iso(now)) as { n: number }).n);
-  const tick = trigger ? await tickHeartbeats(now, undefined, { holder: claimant }) : null;
+  const tick = trigger
+    ? await tickHeartbeats(now, undefined, { holder: claimant, triggerTimeoutMs: options.triggerTimeoutMs })
+    : null;
   return {
     recovered: staleClaims,
     stale_claims: staleClaims,
-    retriggerable,
+    dropped_cycles: droppedCycles,
+    advanced_next: advancedNext,
     due,
     ticked: Boolean(tick),
     ...(tick ? { tick } : {}),
@@ -1111,23 +1230,55 @@ export async function recoverHeartbeats(nowInput?: string | number | Date, holde
   };
 }
 
+export interface HeartbeatSchedulerState {
+  running: boolean;
+  tick_in_flight: boolean;
+  in_flight_ms: number;
+  /** 因为上一次 tick 还没结束而跳过的次数：>0 就是调度被拖住的直接证据。 */
+  skipped_ticks: number;
+  last_error: string | null;
+}
+
+export function getHeartbeatSchedulerState(): HeartbeatSchedulerState {
+  return {
+    running: Boolean(scheduler),
+    tick_in_flight: Boolean(schedulerTick),
+    in_flight_ms: schedulerTick && schedulerTickStartedAt ? Date.now() - schedulerTickStartedAt : 0,
+    skipped_ticks: schedulerSkips,
+    last_error: schedulerLastError,
+  };
+}
+
 export function stopHeartbeatScheduler(): void {
   if (scheduler) clearInterval(scheduler);
   scheduler = null;
+  schedulerTick = null;
+  schedulerTickStartedAt = 0;
 }
 
-export function startHeartbeatScheduler(options: { intervalMs?: number; trigger?: HeartbeatTrigger | null } = {}): void {
+export function startHeartbeatScheduler(
+  options: { intervalMs?: number; trigger?: HeartbeatTrigger | null; triggerTimeoutMs?: number } = {},
+): void {
   stopHeartbeatScheduler();
   if (options.trigger !== undefined) setHeartbeatTrigger(options.trigger);
   const intervalMs = Math.max(1000, options.intervalMs ?? 30_000);
+  const triggerTimeoutMs = options.triggerTimeoutMs;
   scheduler = setInterval(() => {
-    if (schedulerTick) return;
-    schedulerTick = tickHeartbeats()
+    if (schedulerTick) {
+      // 上一次 tick 还没结束：跳过但不静默——计数 + 日志，避免「心跳全停但零线索」。
+      schedulerSkips += 1;
+      const pending = schedulerTickStartedAt ? Date.now() - schedulerTickStartedAt : 0;
+      console.warn(`[heartbeat-scheduler] previous tick still running (${pending}ms), skip #${schedulerSkips}`);
+      return;
+    }
+    schedulerTickStartedAt = Date.now();
+    schedulerTick = tickHeartbeats(undefined, undefined, { triggerTimeoutMs })
       .catch((err) => {
-        console.error('[heartbeat-scheduler]', err instanceof Error ? err.message : String(err));
+        schedulerLastError = err instanceof Error ? err.message : String(err);
+        console.error('[heartbeat-scheduler]', schedulerLastError);
         return null;
       })
-      .finally(() => { schedulerTick = null; }) as Promise<TickSummary>;
+      .finally(() => { schedulerTick = null; schedulerTickStartedAt = 0; }) as Promise<TickSummary>;
   }, intervalMs);
   scheduler.unref?.();
 }
