@@ -407,7 +407,13 @@ if (pwshAvailable) {
 }
 
 const exit3ScriptPath = path.join(dataRoot, 'scripts', 'exit3.mjs');
-fs.writeFileSync(exit3ScriptPath, 'console.error("boom");\nprocess.exit(3);\n', 'utf8');
+// 故意让脚本自己往 stderr 打「命令不存在」的文案：这类 stderr 是脚本的输出，
+// 不是启动失败的证据。用文案猜「命令未启动」会在这里吞掉真实退出码（回归用例 C）。
+fs.writeFileSync(exit3ScriptPath, `
+console.error("boom: 'x' is not recognized as an internal or external command");
+console.error("boom: 'x' 不是内部或外部命令，也不是可运行的程序或批处理文件。");
+process.exit(3);
+`.trimStart(), 'utf8');
 const exit3Input = {
   command: 'node', args: [],
   project_script: { path: 'scripts/exit3.mjs', runner: 'node', args: [], args_allowlist: ['--none=*'] },
@@ -424,9 +430,12 @@ const exit3 = await invokeModule.invokeByName('pwsh', exit3Input, {
 assert.equal(exit3.ok, true, `真实执行的非零退出必须仍是结构化输出：${JSON.stringify(exit3).slice(0, 400)}`);
 assert.equal(exit3.output.exitCode, 3, '真实执行的退出码必须原样返回');
 assert.match(exit3.output.stderr, /boom/);
+// 脚本自己打的「命令不存在」文案必须原样透出，不能反过来被当成启动失败。
+assert.match(exit3.output.stderr, /is not recognized as an internal or external command/);
+assert.match(exit3.output.stderr, /不是内部或外部命令/);
 ok(pwshAvailable
-  ? '缺陷 G：真实执行退出码非 0 仍是结构化输出（本机有 pwsh，命令缺失方向按说明跳过）'
-  : '缺陷 G：命令缺失抛 E_COMMAND_NOT_FOUND（不是 ok=true+exitCode=1），真实执行退出码非 0 仍返回结构化输出');
+  ? '缺陷 G：真实执行退出码非 0 仍是结构化输出，脚本自打的「命令不存在」文案不被误判（本机有 pwsh，命令缺失方向按说明跳过）'
+  : '缺陷 G：命令缺失抛 E_COMMAND_NOT_FOUND（不是 ok=true+exitCode=1）；真实执行退出码非 0 仍返回结构化输出，脚本自打的「命令不存在」文案不被误判');
 
 console.log(`\n[pwsh-project] ${passed} 项断言场景全部通过；dataRoot=${dataRoot}`);
 db.closeDb();

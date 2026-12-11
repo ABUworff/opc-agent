@@ -184,41 +184,32 @@ async function execute(command: string, args: string[], limits: ExecLimits): Pro
   }
 }
 
-/** cmd.exe 报「命令不存在」的文案；zh-CN 系统按 GBK 输出，见 commandNotStarted 的第三条判断。 */
-const COMMAND_NOT_FOUND_TEXT = [
-  /不是内部或外部命令/,
-  /is not recognized as an internal or external command/i,
-  /command not found/i,
-];
-
 /**
- * 「命令无法启动」判定（缺陷 G）。
- * Windows 上 PATH 里找不到裸命令名时，libuv 会兜底交给 cmd.exe 执行，于是缺失命令
- * 不是 ENOENT，而是 exitCode=1 + cmd 的本地化报错（zh-CN 下还是 GBK 字节，按 utf8
- * 解码是乱码，文案匹配不可靠）。所以三路判断，任一命中即为「未启动」：
- *   1. 真实 ENOENT（POSIX、或带路径/盘符的命令）；
- *   2. stderr 命中 cmd/sh 的「命令不存在」文案（en / zh 且可解码时）；
- *   3. win32 上该命令根本无法在 PATH + PATHEXT 内解析（与语言环境无关的兜底）。
+ * 「命令无法启动」判定（缺陷 G）。只保留两路，两路都不是「读 stderr 猜」：
+ *   1. 真实 ENOENT（例：POSIX 上的缺失命令）；
+ *   2. win32 上该命令无法在 PATH + PATHEXT 内解析（与语言环境无关；win32 缺失命令
+ *      走的是 cmd.exe 兜底，不会给 ENOENT，实际靠这条）。
+ * 不用 cmd/sh 的「命令不存在」文案匹配，因为它是纯误报来源：
+ *   - 正报不了：zh-CN 代码页 936，cmd 报错是 GBK 字节，utf8 解码是乱码，文案匹配不到；
+ *   - 会误报：脚本自己往 stderr 打「is not recognized / 不是内部或外部命令」时，
+ *     会被当成命令未启动，把真实执行的退出码吞掉。
  * 判断只认「命令本身不存在」，真实执行后的非零退出不在此列。
  */
-function commandNotStarted(
-  e: { code?: string; stderr?: string | Uint8Array },
-  command: string,
-): boolean {
+function commandNotStarted(e: { code?: string }, command: string): boolean {
   if (e.code === 'ENOENT') return true;
-  const stderr = decodeLoose(e.stderr);
-  if (COMMAND_NOT_FOUND_TEXT.some((pattern) => pattern.test(stderr))) return true;
   return process.platform === 'win32' && !resolvesOnPath(command);
 }
 
-/** 错误对象里的输出用于判断，不做上限校验（超限由 isMaxBuffer 分支单独处理） */
-function decodeLoose(value: string | Uint8Array | undefined): string {
-  return typeof value === 'string' ? value : Buffer.from(value ?? []).toString('utf8');
-}
-
-/** 裸命令名能否在 PATH + PATHEXT 内解析；带分隔符的形态走不到 cmd 兜底，交给 ENOENT 判断。 */
+/**
+ * 命令能否被解析。带分隔符/盘符的形态不像注释里以为的那样会走 ENOENT：
+ * 实测 win32 上 `C:/nonexistent-dir/node.exe` 同样是 exitCode=1（libuv 把不存在的
+ * 路径也交给 cmd.exe 兜底），所以这里按真实文件判断，不能直接返回「能解析」。
+ */
 function resolvesOnPath(command: string): boolean {
-  if (!command || command.includes('/') || command.includes('\\')) return true;
+  if (!command) return true;
+  if (command.includes('/') || command.includes('\\')) {
+    try { return fs.statSync(command).isFile(); } catch { return false; }
+  }
   const extensions = (process.env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean);
   const names = extensions.some((ext) => command.toLowerCase().endsWith(ext.toLowerCase()))
     ? [command]
