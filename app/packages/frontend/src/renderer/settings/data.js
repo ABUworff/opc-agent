@@ -26,7 +26,7 @@ window.OPC = {
           { t: "select", id: "dateFmt", label: "日期格式", desc: "列表与报告中的日期显示方式", v: "2026-12-09", options: ["2026-12-09", "2026/12/09", "09/12/2026"] }
         ] },
         { t: "数据目录", rows: [
-          { t: "path", id: "dataDir", label: "数据目录", desc: "员工产物、会话、记忆与数据库的落盘位置", v: "./app/data", actions: ["打开目录", "更改目录"], restart: "更改后需要重启才能完全生效" }
+          { t: "path", id: "dataDir", label: "数据目录", desc: "员工产物、会话、记忆与数据库的落盘位置", v: "%LOCALAPPDATA%/opc-agent/data", actions: ["打开目录", "更改目录"], restart: "更改后需要重启才能完全生效" }
         ] },
         { t: "网络", rows: [
           { t: "select", id: "proxyMode", label: "代理模式", desc: "决定所有出网请求的路由方式", v: "跟随系统", options: ["跟随系统", "直连", "自定义"] },
@@ -250,7 +250,7 @@ window.OPC = {
           { t: "custom", kind: "matrix" }
         ] },
         { t: "文件权限", tab: "exec", rows: [
-          { t: "path", id: "fileRoot", label: "允许的文件根目录", desc: "所有读写都被限制在这些目录下", v: "./app/data", actions: ["打开目录", "更改目录"] },
+          { t: "path", id: "fileRoot", label: "允许的文件根目录", desc: "所有读写都被限制在这些目录下", v: "%LOCALAPPDATA%/opc-agent/data", actions: ["打开目录", "更改目录"] },
           { t: "switch", id: "writeProject", label: "允许写入项目目录", desc: "允许改动仓库源码", v: false },
           { t: "num", id: "maxFileSize", label: "最大文件大小", desc: "超过此大小的文件不允许写入", v: 20, unit: "MB" }
         ] },
@@ -352,8 +352,8 @@ window.OPC = {
           { t: "switch", id: "perAgentProfile", label: "每个 Agent 独立 Profile", desc: "员工之间的登录态互不可见", v: true }
         ] },
         { t: "路径与文件", tab: "engine", rows: [
-          { t: "path", id: "downloadDir", label: "下载目录", desc: "浏览器下载的默认落盘位置", v: "./app/data/downloads", actions: ["打开目录", "更改目录"] },
-          { t: "path", id: "shotDir", label: "截图目录", desc: "网页截图保存位置", v: "./app/data/shots", actions: ["打开目录", "更改目录"] },
+          { t: "path", id: "downloadDir", label: "下载目录", desc: "浏览器下载的默认落盘位置", v: "%LOCALAPPDATA%/opc-agent/data/downloads", actions: ["打开目录", "更改目录"] },
+          { t: "path", id: "shotDir", label: "截图目录", desc: "网页截图保存位置", v: "%LOCALAPPDATA%/opc-agent/data/shots", actions: ["打开目录", "更改目录"] },
           { t: "switch", id: "upload", label: "允许文件上传", desc: "关闭后员工无法把本地文件传到网页", v: false }
         ] },
         { t: "域名", tab: "site", rows: [
@@ -428,7 +428,7 @@ window.OPC = {
           { t: "action", id: "rotateKey", label: "轮换主密钥", desc: "接后端后可用", btn: "轮换", kind: "danger", danger: "轮换期间模型调用会短暂失败" }
         ] },
         { t: "备份", tab: "key", rows: [
-          { t: "path", id: "backupDir", label: "备份目录", desc: "备份包落盘位置", v: "./app/backups", actions: ["打开目录", "更改目录"] },
+          { t: "path", id: "backupDir", label: "备份目录", desc: "备份包落盘位置", v: "%LOCALAPPDATA%/opc-agent/backups", actions: ["打开目录", "更改目录"] },
           { t: "select", id: "autoBackup", label: "自动备份频率", desc: "按频率打包数据目录", v: "每日", options: ["每日", "每周", "手动"] },
           { t: "action", id: "backupNow", label: "立即备份", desc: "手动打一个备份包", btn: "立即备份", kind: "noop" },
           { t: "action", id: "restore", label: "从备份恢复", desc: "用备份覆盖当前数据", btn: "恢复", kind: "danger", danger: "当前数据会被备份覆盖，且不可撤销" }

@@ -9,7 +9,7 @@
  * agent.run.* 事件按 agent-loop 的真实 payload 形状用真实 emitPlatformEvent 发出。
  * 不加载 registry、不 mock 任何等待逻辑、不 skip/xfail；任何场景失败最终非零退出。
  *
- * 运行：cd ./app\app && node --import tsx scripts/smoke-wait-bridge.mjs
+ * 运行：cd app && node --import tsx scripts/smoke-wait-bridge.mjs
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

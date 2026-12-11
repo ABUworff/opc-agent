@@ -11,7 +11,7 @@
  *   `tools`（原生工具）、`platform`（tool_describe/tool_invoke）、`extensions`（本分片）。
  * - junction 不可用时退化为复制文件并修正相对 import 深度，绝不跳过测试。
  *
- * 运行：cd ./app\app && node --import tsx scripts/smoke-extensions.mjs
+ * 运行：cd app && node --import tsx scripts/smoke-extensions.mjs
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
