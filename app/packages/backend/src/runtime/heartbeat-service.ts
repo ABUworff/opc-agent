@@ -7,12 +7,21 @@
  * - 成功后才 runs+1；失败/no_trigger 不增加 runs，但把 next_run_at 推到下一周期，
  *   避免调度线程紧密重试，last_error 保留真实原因。
  * - 单次崩溃漏跑在恢复后只补一次：成功后从实际触发时刻计算 next，不逐周期追账。
+ * - claim（认领）持久化在 heartbeats 的 claim_* 列上：持有者 holder、令牌 token、过期时间
+ *   expires_at、周期标识 cycle_at（认领时的 next_run_at）与阶段 phase。
+ *   phase='started' 表示已认领但尚未触发，phase='triggered' 表示触发已开始。
+ *   进程崩溃后 claim 留在库里（重启仍在），到期由下一个 tick 回收并写审计
+ *   `heartbeat.claim_recovered`（含回收者、原持有者、超时时长）。
+ *   回收是幂等的：phase='triggered' 的周期已经触发过，回收只结算该周期（runs+1、
+ *   next_run_at 前进），**绝不再触发一次**；只有 phase='started'（崩溃发生在触发前）
+ *   才允许本周期重新触发一次。
  * - active_hours/quiet_hours 使用**本地时区**（进程所在机器的本地时间，getHours/getMinutes）的
  *   HH:MM-HH:MM，支持跨午夜；quiet 优先于 active。时间判定抽成可注入 utcOffsetMinutes 的纯函数，
  *   使任意机器时区下都能做确定性边界测试。
  * - budget 只统计“该心跳自身触发的运行”用量：budget_usage.run_id → agent_runs.input.heartbeat_id，
  *   且不早于该心跳 created_at。不使用 Agent 历史总用量，避免历史账单让心跳永久停用。
  */
+import os from 'node:os';
 import type { ToolActor } from '@opc-agent/shared';
 import { HARD_LIMITS } from '@opc-agent/shared';
 import { getDb, tx } from '../data/db.js';
@@ -66,7 +75,23 @@ export interface HeartbeatRecord {
   created_at: string;
   updated_at: string;
   running?: boolean;
+  /** 当前持久化 claim（存在时才出现）：崩溃后仍可从库/接口观测持有者与过期时间。 */
+  claim?: HeartbeatClaim | null;
   disabled_reason?: string | null;
+}
+
+/**
+ * 一次 tick 的认领凭据（持久化在 heartbeats.claim_* 列）。
+ * cycle_at 是认领时点的 next_run_at，即“本次被消费的周期”；phase 记录崩溃发生在哪个阶段。
+ */
+export interface HeartbeatClaim {
+  holder: string;
+  token: string;
+  expires_at: string;
+  cycle_at: string;
+  phase: 'started' | 'triggered';
+  /** 旧库里 claim 存在 last_error 中（无阶段信息），按已触发处理以避免重复触发。 */
+  legacy?: boolean;
 }
 
 export interface HeartbeatMutationResult extends HeartbeatRecord {
@@ -78,13 +103,14 @@ export interface TickResult {
   heartbeat_id: string;
   id: string;
   agent_id: string;
-  outcome: 'triggered' | 'failed' | 'no_trigger' | 'skipped' | 'disabled' | 'busy';
+  outcome: 'triggered' | 'failed' | 'no_trigger' | 'skipped' | 'disabled' | 'busy' | 'recovered';
   status: string;
   changed: boolean;
   runs: number;
   next_run_at: string;
   error?: string;
   reason?: string;
+  claim?: HeartbeatClaim | null;
   result?: unknown;
 }
 
@@ -97,6 +123,7 @@ export interface TickSummary {
   skipped: number;
   disabled: number;
   busy: number;
+  recovered: number;
   results: TickResult[];
 }
 
@@ -118,17 +145,25 @@ interface HeartbeatRow extends Record<string, unknown> {
   created_by: string | null;
   created_at: string;
   updated_at: string;
+  claim_holder: string | null;
+  claim_token: string | null;
+  claim_expires_at: string | null;
+  claim_cycle_at: string | null;
+  claim_phase: string | null;
 }
 
 export interface MinuteWindow { start: number; end: number; raw: string }
 
-const CLAIM_PREFIX = 'E_HEARTBEAT_RUNNING:';
-const CLAIM_TTL_MS = HARD_LIMITS.maxRunDurationMs;
+/** 旧实现把 claim 塞在 last_error 里（`E_HEARTBEAT_RUNNING:<expires>:<token>`），仅为读旧库保留。 */
+const LEGACY_CLAIM_PREFIX = 'E_HEARTBEAT_RUNNING:';
+/** claim 有效期；超过它未释放即视为崩溃遗留，由下一个 tick 回收。 */
+export const HEARTBEAT_CLAIM_TTL_MS = HARD_LIMITS.maxRunDurationMs;
 const MAX_ACTION = 4000;
 const MAX_WINDOWS = 24;
 let trigger: HeartbeatTrigger | null = null;
 let scheduler: NodeJS.Timeout | null = null;
 let schedulerTick: Promise<TickSummary> | null = null;
+let holderId: string | null = null;
 
 function fail(code: string, message: string): never {
   throw new Error(`${code}: ${message}`);
@@ -260,18 +295,52 @@ export function nextAllowedTime(
   return null;
 }
 
-function parseClaim(lastError: string | null): { expiresAt: number; token: string } | null {
-  if (!lastError?.startsWith(CLAIM_PREFIX)) return null;
-  const rest = lastError.slice(CLAIM_PREFIX.length);
-  const separator = rest.indexOf(':');
+/**
+ * 本进程的认领持有者标识。同一进程内稳定；进程重启后必然不同（pid + 启动时刻），
+ * 因此“重启后仍在的 claim”能被识别成别人的、并进入回收流程。
+ */
+export function heartbeatHolderId(): string {
+  if (!holderId) holderId = `${process.pid}@${os.hostname()}#${new Date().toISOString()}`;
+  return holderId;
+}
+
+/**
+ * 读取持久化 claim：优先 claim_* 列；旧库仍可能把 claim 编码在 last_error 里，
+ * 这种情况按 phase='triggered' 处理（没有阶段信息时宁可只结算、不再触发一次）。
+ */
+function readClaim(row: HeartbeatRow): HeartbeatClaim | null {
+  if (row.claim_token && row.claim_expires_at) {
+    const expiresAt = Date.parse(row.claim_expires_at);
+    if (!Number.isFinite(expiresAt)) return null;
+    return {
+      holder: row.claim_holder ?? 'unknown',
+      token: row.claim_token,
+      expires_at: row.claim_expires_at,
+      cycle_at: row.claim_cycle_at ?? row.next_run_at,
+      phase: row.claim_phase === 'triggered' ? 'triggered' : 'started',
+    };
+  }
+  const lastError = row.last_error;
+  if (!lastError?.startsWith(LEGACY_CLAIM_PREFIX)) return null;
+  const rest = lastError.slice(LEGACY_CLAIM_PREFIX.length);
+  // 旧格式是 `<ISO8601>:<token>`，ISO 里本身带冒号，必须从最后一个冒号切分。
+  const separator = rest.lastIndexOf(':');
   const expiresAt = Date.parse(rest.slice(0, separator));
   if (!Number.isFinite(expiresAt)) return null;
-  return { expiresAt, token: rest.slice(separator + 1) };
+  return {
+    holder: 'legacy:last_error',
+    // token 保留整段原文（含过期时间），回收时用它精确匹配 last_error。
+    token: rest,
+    expires_at: new Date(expiresAt).toISOString(),
+    cycle_at: row.next_run_at,
+    phase: 'triggered',
+    legacy: true,
+  };
 }
 
 function mapRow(row: HeartbeatRow): HeartbeatRecord {
-  const claim = parseClaim(row.last_error);
-  const running = Boolean(claim && claim.expiresAt > Date.now());
+  const claim = readClaim(row);
+  const running = Boolean(claim && Date.parse(claim.expires_at) > Date.now());
   return {
     id: row.id,
     heartbeat_id: row.id,
@@ -289,14 +358,21 @@ function mapRow(row: HeartbeatRow): HeartbeatRecord {
     enabled: Boolean(row.enabled),
     budget: row.budget ?? null,
     last_run_at: row.last_run_at ?? null,
-    last_error: claim ? null : (row.last_error ?? null),
+    last_error: row.last_error ?? null,
     created_by: row.created_by ?? null,
     created_at: row.created_at,
     updated_at: row.updated_at,
     ...(running ? { running: true } : {}),
-    ...(row.enabled === 0 && row.last_error?.startsWith('E_HEARTBEAT_') && !claim
+    ...(claim ? { claim: publicClaim(claim) } : {}),
+    ...(row.enabled === 0 && row.last_error?.startsWith('E_HEARTBEAT_')
+      && !row.last_error.startsWith(LEGACY_CLAIM_PREFIX)
       ? { disabled_reason: row.last_error.split(':')[0] } : {}),
   };
+}
+
+function publicClaim(claim: HeartbeatClaim): HeartbeatClaim {
+  const { legacy, ...rest } = claim;
+  return legacy ? { ...rest, legacy } : rest;
 }
 
 function parseJsonArray(value: string): string[] {
@@ -578,11 +654,152 @@ export function heartbeatBudgetCost(input: {
 export interface HeartbeatTickOptions {
   /** 固定时区偏移（分钟）；默认使用进程本地时区。仅供确定性测试/特殊部署使用。 */
   utcOffsetMinutes?: number;
+  /** 认领持有者标识；默认本进程标识。仅供确定性测试/多进程部署显式区分使用。 */
+  holder?: string;
 }
 
 function nextCycle(row: HeartbeatRow, now: number): string {
   // 从本次 tick 的实际时间起算，积压周期不会在一次 tick 后连续补跑。
   return iso(now + Math.max(1, Number(row.interval_min)) * 60_000);
+}
+
+/**
+ * 清空 claim 列（带 token 守卫：只清自己那一份，不会误删别人刚抢到的认领）。
+ * 旧库把 claim 编码在 last_error 里，这里一并清掉那行标记，避免它被当成真实错误。
+ */
+function clearClaim(tenantId: string, heartbeatId: string, token: string): boolean {
+  const update = db().prepare(`
+    UPDATE heartbeats
+       SET claim_holder = NULL, claim_token = NULL, claim_expires_at = NULL,
+           claim_cycle_at = NULL, claim_phase = NULL,
+           last_error = CASE WHEN last_error LIKE '${LEGACY_CLAIM_PREFIX}%' THEN NULL ELSE last_error END
+     WHERE id = ? AND tenant_id = ? AND claim_token = ?
+  `).run(heartbeatId, tenantId, token);
+  return update.changes === 1;
+}
+
+/** 阶段推进到 triggered：崩溃后回收方据此判断“该周期已经触发过”，不再重跑。 */
+function markClaimTriggered(row: HeartbeatRow, token: string, at: string): void {
+  db().prepare(`
+    UPDATE heartbeats SET claim_phase = 'triggered', updated_at = ?
+    WHERE id = ? AND tenant_id = ? AND claim_token = ?
+  `).run(at, row.id, row.tenant_id, token);
+}
+
+/** 失败分支：写入真实错误、把 next 推到下一周期，并释放本次 claim（同一个 UPDATE 完成）。 */
+function releaseClaimWithError(
+  row: HeartbeatRow,
+  token: string,
+  message: string,
+  next: string,
+  at: string,
+): void {
+  db().prepare(`
+    UPDATE heartbeats
+       SET last_error = ?, next_run_at = ?, updated_at = ?,
+           claim_holder = NULL, claim_token = NULL, claim_expires_at = NULL,
+           claim_cycle_at = NULL, claim_phase = NULL
+     WHERE id = ? AND tenant_id = ? AND claim_token = ?
+  `).run(message, next, at, row.id, row.tenant_id, token);
+}
+
+export interface ClaimRecovery {
+  /** claim 仍是同一份并被本次调用回收；false 表示已被别的 tick 先回收。 */
+  reclaimed: boolean;
+  /** 该周期是否还能再触发一次（仅 phase='started' 允许）。 */
+  retrigger: boolean;
+  runs: number;
+  next_run_at: string;
+  enabled: boolean;
+  claim: HeartbeatClaim;
+  expired_for_ms: number;
+}
+
+/**
+ * 回收已过期的 claim 并写一条审计事件（谁回收的、原持有者、超时时长、周期、阶段）。
+ *
+ * 幂等约定：phase='triggered' 说明该周期已经触发过（崩溃发生在触发之后），
+ * 回收只结算该周期——runs+1、next_run_at 前进一个周期——**绝不再次触发**。
+ * phase='started'（崩溃发生在触发之前）才允许本周期重新触发一次。
+ * 条件 UPDATE 用 token+expires_at+phase 做 CAS，并发 tick 只有一个能真正回收。
+ */
+function reclaimExpiredClaim(
+  row: HeartbeatRow,
+  claim: HeartbeatClaim,
+  now: number,
+  holder: string,
+): ClaimRecovery {
+  const at = iso(now);
+  const retrigger = claim.phase !== 'triggered';
+  const expiredFor = Math.max(0, now - Date.parse(claim.expires_at));
+  const next = retrigger ? row.next_run_at : nextCycle(row, now);
+  const newRuns = retrigger ? Number(row.runs) : Number(row.runs) + 1;
+  const reachedMax = !retrigger && row.max_runs !== null && newRuns >= Number(row.max_runs);
+  const nextEnabled = retrigger ? Number(row.enabled) : (reachedMax ? 0 : Number(row.enabled));
+
+  const reclaimed = tx(() => {
+    // CAS：新库按 token+expires_at+phase 认自己那一份 claim；旧库把 claim 编码在 last_error 里，按该行匹配。
+    const guard = claim.legacy
+      ? 'claim_token IS NULL AND last_error = ?'
+      : 'claim_token = ? AND claim_expires_at = ? AND claim_phase IS ?';
+    const guardParams: unknown[] = claim.legacy
+      ? [`${LEGACY_CLAIM_PREFIX}${claim.token}`]
+      : [claim.token, claim.expires_at, row.claim_phase ?? null];
+    const update = db().prepare(`
+      UPDATE heartbeats
+         SET claim_holder = NULL, claim_token = NULL, claim_expires_at = NULL,
+             claim_cycle_at = NULL, claim_phase = NULL,
+             runs = ?, next_run_at = ?, enabled = ?,
+             last_run_at = ?, updated_at = ?,
+             last_error = CASE WHEN last_error LIKE '${LEGACY_CLAIM_PREFIX}%' THEN NULL ELSE last_error END
+       WHERE id = ? AND tenant_id = ? AND ${guard}
+    `).run(
+      newRuns, next, nextEnabled,
+      retrigger ? row.last_run_at : at, at,
+      row.id, row.tenant_id, ...guardParams,
+    );
+    if (update.changes !== 1) return false;
+    const updated = requireRow(row.tenant_id, row.id);
+    const detail = {
+      reclaimed_by: holder,
+      previous_holder: claim.holder,
+      previous_token: claim.token,
+      previous_phase: claim.phase,
+      claim_expires_at: claim.expires_at,
+      claim_ttl_ms: HEARTBEAT_CLAIM_TTL_MS,
+      expired_for_ms: expiredFor,
+      cycle_at: claim.cycle_at,
+      retriggered: retrigger,
+      runs: newRuns,
+      next_run_at: next,
+      ...(claim.legacy ? { legacy_claim: true } : {}),
+    };
+    audit(
+      updated,
+      'heartbeat.claim_recovered',
+      retrigger
+        ? `回收过期 claim（超时 ${Math.round(expiredFor / 1000)}s），该周期未触发过，允许补跑一次`
+        : `回收过期 claim（超时 ${Math.round(expiredFor / 1000)}s），该周期已触发过，跳过以免重复触发`,
+      detail,
+      { type: 'system', id: `heartbeat-recovery:${holder}` },
+    );
+    event(updated, 'heartbeat.claim_recovered', {
+      status: retrigger ? 'recovered' : 'recovered_no_retrigger',
+      ...detail,
+      ...(reachedMax ? { reason: 'E_HEARTBEAT_MAX_RUNS' } : {}),
+    });
+    return true;
+  });
+
+  return {
+    reclaimed,
+    retrigger,
+    runs: newRuns,
+    next_run_at: next,
+    enabled: Boolean(nextEnabled),
+    claim,
+    expired_for_ms: expiredFor,
+  };
 }
 
 /** 停用只写一次：UPDATE 带 enabled = 1 守卫，并发/重复 tick 时不会重复落审计与事件。 */
@@ -596,7 +813,10 @@ function disableForLimit(
   const changed = tx(() => {
     const current = requireRow(row.tenant_id, row.id);
     const update = db().prepare(`
-      UPDATE heartbeats SET enabled = 0, last_error = ?, updated_at = ?
+      UPDATE heartbeats
+         SET enabled = 0, last_error = ?, updated_at = ?,
+             claim_holder = NULL, claim_token = NULL, claim_expires_at = NULL,
+             claim_cycle_at = NULL, claim_phase = NULL
       WHERE id = ? AND tenant_id = ? AND enabled = 1
     `).run(`${code}: ${message}`.slice(0, 2000), at, row.id, row.tenant_id);
     if (update.changes !== 1) return false;
@@ -629,7 +849,10 @@ function skipUntilAllowed(
   const next = iso(nextAllowed);
   const at = iso(now);
   const update = db().prepare(`
-    UPDATE heartbeats SET next_run_at = ?, last_error = NULL, updated_at = ?
+    UPDATE heartbeats
+       SET next_run_at = ?, last_error = NULL, updated_at = ?,
+           claim_holder = NULL, claim_token = NULL, claim_expires_at = NULL,
+           claim_cycle_at = NULL, claim_phase = NULL
     WHERE id = ? AND tenant_id = ? AND enabled = 1
   `).run(next, at, row.id, row.tenant_id);
   if (update.changes !== 1) {
@@ -664,6 +887,7 @@ export async function tickHeartbeats(
 ): Promise<TickSummary> {
   const now = asTime(nowInput);
   const utcOffsetMinutes = options.utcOffsetMinutes;
+  const holder = options.holder ?? heartbeatHolderId();
   const at = iso(now);
   const rows = db().prepare(`
     SELECT * FROM heartbeats WHERE enabled = 1 AND next_run_at <= ?
@@ -673,27 +897,50 @@ export async function tickHeartbeats(
   const activeTrigger = triggerOverride === undefined ? trigger : triggerOverride;
 
   for (const candidate of rows) {
-    const row = requireRow(candidate.tenant_id, candidate.id);
+    let row = requireRow(candidate.tenant_id, candidate.id);
     if (!row.enabled || Date.parse(row.next_run_at) > now) continue;
-    const existingClaim = parseClaim(row.last_error);
-    if (existingClaim && existingClaim.expiresAt > now) {
-      results.push({
-        heartbeat_id: row.id, id: row.id, agent_id: row.agent_id,
-        outcome: 'busy', status: 'running', changed: false,
-        runs: Number(row.runs), next_run_at: row.next_run_at,
-        reason: 'claim_active',
-      });
-      continue;
+
+    const existingClaim = readClaim(row);
+    if (existingClaim) {
+      if (Date.parse(existingClaim.expires_at) > now) {
+        results.push({
+          heartbeat_id: row.id, id: row.id, agent_id: row.agent_id,
+          outcome: 'busy', status: 'running', changed: false,
+          runs: Number(row.runs), next_run_at: row.next_run_at,
+          reason: 'claim_active', claim: publicClaim(existingClaim),
+        });
+        continue;
+      }
+      // 过期 claim：回收并写审计；该周期是否还能再触发一次由 phase 决定。
+      const recovery = reclaimExpiredClaim(row, existingClaim, now, holder);
+      if (!recovery.reclaimed) {
+        // 同批次/并发 tick 已经回收过：读最新状态，未到期就不再重复触发。
+        row = requireRow(candidate.tenant_id, candidate.id);
+        if (!row.enabled || Date.parse(row.next_run_at) > now) continue;
+      } else if (!recovery.retrigger) {
+        results.push({
+          heartbeat_id: row.id, id: row.id, agent_id: row.agent_id,
+          outcome: 'recovered', status: 'recovered', changed: true,
+          runs: recovery.runs, next_run_at: recovery.next_run_at,
+          reason: 'stale_claim_recovered', claim: publicClaim(existingClaim),
+        });
+        continue;
+      } else {
+        row = requireRow(candidate.tenant_id, candidate.id);
+        if (!row.enabled || Date.parse(row.next_run_at) > now) continue;
+      }
     }
 
-    const claim = `${CLAIM_PREFIX}${iso(now + CLAIM_TTL_MS)}:${newId('claim')}`;
+    const claimToken = newId('claim');
     const claimed = db().prepare(`
-      UPDATE heartbeats SET last_error = ?, updated_at = ?
-      WHERE id = ? AND tenant_id = ? AND enabled = 1 AND next_run_at = ?
-        AND runs = ? AND updated_at = ? AND last_error IS ?
+      UPDATE heartbeats
+         SET claim_holder = ?, claim_token = ?, claim_expires_at = ?, claim_cycle_at = ?,
+             claim_phase = 'started', updated_at = ?
+       WHERE id = ? AND tenant_id = ? AND enabled = 1
+         AND next_run_at = ? AND runs = ? AND claim_token IS NULL
     `).run(
-      claim, at, row.id, row.tenant_id, row.next_run_at, row.runs,
-      row.updated_at, row.last_error,
+      holder, claimToken, iso(now + HEARTBEAT_CLAIM_TTL_MS), row.next_run_at, at,
+      row.id, row.tenant_id, row.next_run_at, row.runs,
     );
     if (claimed.changes !== 1) continue;
 
@@ -733,10 +980,7 @@ export async function tickHeartbeats(
       if (!agent || agent.status !== 'active') {
         const message = 'E_AGENT_DISABLED: Agent 不存在、已归档或停用';
         const next = nextCycle(row, now);
-        db().prepare(`
-          UPDATE heartbeats SET last_error = ?, next_run_at = ?, updated_at = ?
-          WHERE id = ? AND tenant_id = ?
-        `).run(message, next, at, row.id, row.tenant_id);
+        releaseClaimWithError(row, claimToken, message, next, at);
         results.push({
           heartbeat_id: row.id, id: row.id, agent_id: row.agent_id,
           outcome: 'failed', status: 'failed', changed: true,
@@ -748,10 +992,7 @@ export async function tickHeartbeats(
       if (!activeTrigger) {
         const message = 'E_HEARTBEAT_NO_TRIGGER: 尚未注册 Agent 运行触发器';
         const next = nextCycle(row, now);
-        db().prepare(`
-          UPDATE heartbeats SET last_error = ?, next_run_at = ?, updated_at = ?
-          WHERE id = ? AND tenant_id = ?
-        `).run(message, next, at, row.id, row.tenant_id);
+        releaseClaimWithError(row, claimToken, message, next, at);
         const updated = requireRow(row.tenant_id, row.id);
         audit(updated, 'heartbeat.no_trigger', '心跳到期但没有 trigger，未计为成功', { next_run_at: next });
         event(updated, 'heartbeat.failed', {
@@ -765,6 +1006,10 @@ export async function tickHeartbeats(
         continue;
       }
 
+      // 触发前先把阶段推进到 triggered 并落库：此后崩溃的周期视为“已触发”，
+      // 回收只会结算它，绝不会再触发一次（幂等）。
+      markClaimTriggered(row, claimToken, at);
+
       let triggerResult: unknown;
       try {
         triggerResult = await activeTrigger({ heartbeat: mapRow(row), agent, now: at });
@@ -772,10 +1017,7 @@ export async function tickHeartbeats(
         const raw = err instanceof Error ? err.message : String(err);
         const message = redactSensitiveText(raw).slice(0, 2000);
         const next = nextCycle(row, now);
-        db().prepare(`
-          UPDATE heartbeats SET last_error = ?, next_run_at = ?, updated_at = ?
-          WHERE id = ? AND tenant_id = ?
-        `).run(message, next, at, row.id, row.tenant_id);
+        releaseClaimWithError(row, claimToken, message, next, at);
         const updated = requireRow(row.tenant_id, row.id);
         audit(updated, 'heartbeat.failed', '心跳 trigger 失败，未增加 runs', {
           error: message.split('\n')[0].slice(0, 500), next_run_at: next,
@@ -796,7 +1038,9 @@ export async function tickHeartbeats(
       const reachedMax = row.max_runs !== null && newRuns >= Number(row.max_runs);
       db().prepare(`
         UPDATE heartbeats SET runs = ?, last_run_at = ?, next_run_at = ?,
-          last_error = NULL, enabled = ?, updated_at = ?
+          last_error = NULL, enabled = ?, updated_at = ?,
+          claim_holder = NULL, claim_token = NULL, claim_expires_at = NULL,
+          claim_cycle_at = NULL, claim_phase = NULL
         WHERE id = ? AND tenant_id = ? AND enabled = 1 AND runs = ?
       `).run(newRuns, at, next, reachedMax ? 0 : 1, at, row.id, row.tenant_id, row.runs);
       const updated = requireRow(row.tenant_id, row.id);
@@ -816,49 +1060,46 @@ export async function tickHeartbeats(
         result: redactSensitiveValue(triggerResult ?? null),
       });
     } finally {
-      // 所有正常分支都已改写 last_error；若出现意外提前退出，释放 claim，避免永久 busy。
-      const current = requireRow(row.tenant_id, row.id);
-      if (current.last_error === claim) {
-        db().prepare('UPDATE heartbeats SET last_error = NULL WHERE id = ? AND tenant_id = ?')
-          .run(row.id, row.tenant_id);
-      }
+      // 所有正常分支都已释放 claim；若出现意外提前退出，按 token 兜底释放，避免永久 busy。
+      clearClaim(row.tenant_id, row.id, claimToken);
     }
   }
 
   const summary: TickSummary = {
     now: at,
     due: rows.length,
-    triggered: 0, failed: 0, no_trigger: 0, skipped: 0, disabled: 0, busy: 0,
+    triggered: 0, failed: 0, no_trigger: 0, skipped: 0, disabled: 0, busy: 0, recovered: 0,
     results,
   };
   for (const result of results) summary[result.outcome] += 1;
   return summary;
 }
 
-/** 清理已过期的进程内/崩溃 claim；存在 trigger 时立即补算一次到期心跳。 */
-export async function recoverHeartbeats(nowInput?: string | number | Date) {
+/** 清理已过期的崩溃 claim（写审计）；存在 trigger 时立即补算一次到期心跳。 */
+export async function recoverHeartbeats(nowInput?: string | number | Date, holder?: string) {
   const now = asTime(nowInput);
+  const claimant = holder ?? heartbeatHolderId();
   const rows = db().prepare(`
     SELECT * FROM heartbeats WHERE enabled = 1
   `).all() as HeartbeatRow[];
   let staleClaims = 0;
+  let retriggerable = 0;
   for (const row of rows) {
-    const claim = parseClaim(row.last_error);
-    if (claim && claim.expiresAt <= now) {
-      db().prepare(`
-        UPDATE heartbeats SET last_error = NULL, updated_at = ?
-        WHERE id = ? AND tenant_id = ? AND last_error = ?
-      `).run(iso(now), row.id, row.tenant_id, row.last_error);
-      staleClaims += 1;
-    }
+    const claim = readClaim(row);
+    if (!claim || Date.parse(claim.expires_at) > now) continue;
+    const recovery = reclaimExpiredClaim(row, claim, now, claimant);
+    if (!recovery.reclaimed) continue;
+    staleClaims += 1;
+    if (recovery.retrigger) retriggerable += 1;
   }
   const due = Number((db().prepare(`
     SELECT COUNT(*) AS n FROM heartbeats WHERE enabled = 1 AND next_run_at <= ?
   `).get(iso(now)) as { n: number }).n);
-  const tick = trigger ? await tickHeartbeats(now) : null;
+  const tick = trigger ? await tickHeartbeats(now, undefined, { holder: claimant }) : null;
   return {
     recovered: staleClaims,
     stale_claims: staleClaims,
+    retriggerable,
     due,
     ticked: Boolean(tick),
     ...(tick ? { tick } : {}),

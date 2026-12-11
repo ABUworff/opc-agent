@@ -156,6 +156,14 @@ function migrate(sqlite: Database.Database): void {
 
   // 通用 Agent 工具层：全部为新增表/索引，旧表结构与历史数据保持原样。
   sqlite.exec(PLATFORM_DDL);
+  // 心跳 claim 从 last_error 编码升级为独立列（持有者/令牌/过期/周期/阶段）；旧库靠 ALTER 补齐。
+  const heartbeatCols = new Set(
+    sqlite.prepare('PRAGMA table_info(heartbeats)').all().map((r) => String((r as { name: string }).name))
+  );
+  for (const column of ['claim_holder', 'claim_token', 'claim_expires_at', 'claim_cycle_at', 'claim_phase']) {
+    if (!heartbeatCols.has(column)) sqlite.exec(`ALTER TABLE heartbeats ADD COLUMN ${column} TEXT`);
+  }
+  sqlite.exec('CREATE INDEX IF NOT EXISTS idx_heartbeats_claim ON heartbeats(claim_expires_at)');
   const traceCols = new Set(
     sqlite.prepare('PRAGMA table_info(traces)').all().map((r) => String((r as { name: string }).name))
   );

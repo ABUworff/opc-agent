@@ -239,6 +239,11 @@ CREATE TABLE IF NOT EXISTS heartbeats (
   budget REAL,
   last_run_at TEXT,
   last_error TEXT,
+  claim_holder TEXT,
+  claim_token TEXT,
+  claim_expires_at TEXT,
+  claim_cycle_at TEXT,
+  claim_phase TEXT,
   created_by TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL

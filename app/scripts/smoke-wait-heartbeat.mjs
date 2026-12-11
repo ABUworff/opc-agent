@@ -250,6 +250,135 @@ try {
   assert.equal(hb.getHeartbeat(tenant, budgetHb.id).enabled, false);
   ok('该心跳自身用量超预算才停用（E_BUDGET_EXHAUSTED），后续 tick 不再重复写停用审计');
 
+  // ---------- 心跳崩溃 claim 回收（可靠性第二批 A）----------
+  const CLAIM_TTL = hb.HEARTBEAT_CLAIM_TTL_MS;
+  const claimAudits = () => sqliteDb.prepare(`
+    SELECT * FROM audit_log
+    WHERE tenant_id = ? AND action = 'heartbeat.claim_recovered'
+    ORDER BY id ASC
+  `).all(tenant);
+  const claimEvents = () => sqliteDb.prepare(`
+    SELECT * FROM platform_events
+    WHERE tenant_id = ? AND kind = 'heartbeat.claim_recovered'
+    ORDER BY id ASC
+  `).all(tenant);
+
+  // ① 模拟进程在 tick 中崩溃：trigger 永不 resolve，tick 既不成功也不失败，
+  //    claim 原样留在库里（真实崩溃时进程被杀，同样不会走到任何清理分支）。
+  const crashBase = Date.parse('2026-12-09T12:00:00.000Z');
+  const crashHb = hb.registerHeartbeat({
+    tenantId: tenant, agentId: agent, intervalMin: 5, action: '崩溃 claim 回收冒烟',
+    now: crashBase, nextRunAt: crashBase,
+  });
+  let crashTriggerCalls = 0;
+  hb.tickHeartbeats(crashBase, () => { crashTriggerCalls++; return new Promise(() => {}); },
+    { holder: 'holder-crash' }); // 故意不 await：这一次 tick 永远不会结束
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(crashTriggerCalls, 1, '崩溃前该周期的 trigger 应已调用一次');
+  const claimedHb = hb.getHeartbeat(tenant, crashHb.id);
+  assert.ok(claimedHb.claim, '崩溃后 claim 必须持久化在库里');
+  assert.equal(claimedHb.claim.holder, 'holder-crash', 'claim 必须带持有者标识');
+  assert.equal(claimedHb.claim.expires_at, new Date(crashBase + CLAIM_TTL).toISOString(), 'claim 必须带过期时间');
+  assert.equal(claimedHb.claim.cycle_at, new Date(crashBase).toISOString(), 'claim 必须记下被消费的周期');
+  assert.equal(claimedHb.claim.phase, 'triggered', '触发已开始，阶段必须落库为 triggered');
+  assert.equal(claimedHb.claim.token.startsWith('claim_'), true);
+  assert.equal(claimedHb.runs, 0, '崩溃的 tick 没有写 runs');
+  ok(`崩溃 tick 留下持久化 claim：holder=${claimedHb.claim.holder}、expires_at 与周期/阶段齐全`);
+
+  // ② 未过期：第二个 tick 仍然 busy，不能被误回收
+  let postCrashCalls = 0;
+  const busyTick = await hb.tickHeartbeats(crashBase + CLAIM_TTL - 1000,
+    () => { postCrashCalls++; }, { holder: 'holder-next' });
+  const busyResult = busyTick.results.find((r) => r.heartbeat_id === crashHb.id);
+  assert.equal(busyResult.outcome, 'busy', JSON.stringify(busyResult));
+  assert.equal(busyResult.reason, 'claim_active');
+  assert.equal(busyResult.claim.holder, 'holder-crash');
+  assert.equal(busyTick.recovered, 0, '未过期不得回收');
+  assert.equal(postCrashCalls, 0, '未过期 claim 不得触发');
+  assert.equal(hb.getHeartbeat(tenant, crashHb.id).claim.token, claimedHb.claim.token, '未过期 claim 不得被改写');
+  assert.equal(claimAudits().length, 0, '未过期不得写回收审计');
+  ok('未过期 claim：第二个 tick 仍返回 busy，持有者/令牌不变且不写回收审计');
+
+  // ③ 到期：下一个 tick 回收 → 写审计 → 同一周期只触发一次
+  const expireAt = crashBase + CLAIM_TTL + 1000;
+  const reclaimTick = await hb.tickHeartbeats(expireAt, () => { postCrashCalls++; }, { holder: 'holder-next' });
+  const reclaimResult = reclaimTick.results.find((r) => r.heartbeat_id === crashHb.id);
+  assert.equal(reclaimResult.outcome, 'recovered', JSON.stringify(reclaimResult));
+  assert.equal(reclaimResult.reason, 'stale_claim_recovered');
+  assert.equal(reclaimTick.recovered, 1);
+  assert.equal(postCrashCalls, 0, '已触发过的周期回收后不得再触发一次');
+  assert.equal(crashTriggerCalls, 1, '同一周期总共只能触发一次');
+  const audits = claimAudits();
+  assert.equal(audits.length, 1, '一次回收只写一条审计');
+  const auditDetail = JSON.parse(audits[0].detail);
+  assert.equal(audits[0].entity_type, 'heartbeat');
+  assert.equal(audits[0].entity_id, crashHb.id);
+  assert.equal(audits[0].actor_id, 'heartbeat-recovery:holder-next', '审计必须能看出是谁回收的');
+  assert.equal(auditDetail.reclaimed_by, 'holder-next');
+  assert.equal(auditDetail.previous_holder, 'holder-crash', '审计必须记录原持有者');
+  assert.equal(auditDetail.claim_ttl_ms, CLAIM_TTL, '审计必须记录超时时长');
+  assert.equal(auditDetail.expired_for_ms, 1000);
+  assert.equal(auditDetail.claim_expires_at, new Date(crashBase + CLAIM_TTL).toISOString());
+  assert.equal(auditDetail.cycle_at, new Date(crashBase).toISOString());
+  assert.equal(auditDetail.previous_phase, 'triggered');
+  assert.equal(auditDetail.retriggered, false);
+  assert.equal(claimEvents().length, 1, '回收同时发一条 platform event');
+  const recoveredHb = hb.getHeartbeat(tenant, crashHb.id);
+  assert.equal(recoveredHb.claim, undefined, '回收后 claim 列必须清空');
+  assert.equal(recoveredHb.runs, 1, '已触发过的周期按已消费记账 runs+1');
+  assert.equal(recoveredHb.next_run_at, new Date(expireAt + 5 * 60_000).toISOString());
+  const afterReclaim = await hb.tickHeartbeats(expireAt + 1000, () => { postCrashCalls++; }, { holder: 'holder-next' });
+  assert.equal(afterReclaim.results.some((r) => r.heartbeat_id === crashHb.id), false, '回收后该周期不再到期');
+  assert.equal(crashTriggerCalls, 1);
+  ok('到期 claim 被下一个 tick 回收：审计含回收者/原持有者/超时时长/周期/阶段，runs+1，同一周期只触发一次');
+  hb.cancelHeartbeat(tenant, crashHb.id, { type: 'owner', id: 'owner' });
+
+  // ④ 崩溃发生在触发之前（phase='started'）：回收后允许补跑一次，且只一次
+  const startedBase = Date.parse('2026-12-09T13:00:00.000Z');
+  const startedHb = hb.registerHeartbeat({
+    tenantId: tenant, agentId: agent, intervalMin: 5, action: '触发前崩溃冒烟',
+    now: startedBase, nextRunAt: startedBase,
+  });
+  sqliteDb.prepare(`
+    UPDATE heartbeats SET claim_holder = ?, claim_token = ?, claim_expires_at = ?,
+      claim_cycle_at = ?, claim_phase = 'started' WHERE id = ?
+  `).run('holder-crash-started', 'claim_started_probe',
+    new Date(startedBase + CLAIM_TTL).toISOString(), new Date(startedBase).toISOString(), startedHb.id);
+  let startedCalls = 0;
+  const retryTick = await hb.tickHeartbeats(startedBase + CLAIM_TTL + 1000,
+    () => { startedCalls++; }, { holder: 'holder-next' });
+  assert.equal(retryTick.results.find((r) => r.heartbeat_id === startedHb.id).outcome, 'triggered',
+    JSON.stringify(retryTick.results));
+  assert.equal(startedCalls, 1, '触发前崩溃的周期允许补跑一次');
+  const startedAudit = claimAudits().filter((row) => row.entity_id === startedHb.id);
+  assert.equal(startedAudit.length, 1);
+  assert.equal(JSON.parse(startedAudit[0].detail).retriggered, true);
+  assert.equal(JSON.parse(startedAudit[0].detail).previous_phase, 'started');
+  await hb.tickHeartbeats(startedBase + CLAIM_TTL + 2000, () => { startedCalls++; }, { holder: 'holder-next' });
+  assert.equal(startedCalls, 1, '补跑后同一周期不得再次触发');
+  hb.cancelHeartbeat(tenant, startedHb.id, { type: 'owner', id: 'owner' });
+  ok('触发前崩溃（phase=started）的周期回收后补跑恰好一次，之后同周期不再触发');
+
+  // ⑤ 旧库兼容：claim 编码在 last_error 里时按“已触发”回收，不重跑且清掉旧标记
+  const legacyBase = Date.parse('2026-12-09T14:00:00.000Z');
+  const legacyHb = hb.registerHeartbeat({
+    tenantId: tenant, agentId: agent, intervalMin: 5, action: '旧库 claim 兼容冒烟',
+    now: legacyBase, nextRunAt: legacyBase,
+  });
+  sqliteDb.prepare('UPDATE heartbeats SET last_error = ? WHERE id = ?')
+    .run(`E_HEARTBEAT_RUNNING:${new Date(legacyBase + CLAIM_TTL).toISOString()}:claim_legacy_probe`, legacyHb.id);
+  let legacyCalls = 0;
+  const legacyTick = await hb.tickHeartbeats(legacyBase + CLAIM_TTL + 1000,
+    () => { legacyCalls++; }, { holder: 'holder-next' });
+  assert.equal(legacyTick.results.find((r) => r.heartbeat_id === legacyHb.id).outcome, 'recovered',
+    JSON.stringify(legacyTick.results));
+  assert.equal(legacyCalls, 0, '旧库 claim 没有阶段信息时按已触发处理，不重跑');
+  const legacyAfter = hb.getHeartbeat(tenant, legacyHb.id);
+  assert.equal(legacyAfter.last_error, null, '旧 marker 必须被清掉，不能留成假错误');
+  assert.equal(JSON.parse(claimAudits().filter((row) => row.entity_id === legacyHb.id)[0].detail).legacy_claim, true);
+  hb.cancelHeartbeat(tenant, legacyHb.id, { type: 'owner', id: 'owner' });
+  ok('旧库把 claim 编码在 last_error 时按已触发回收：不重跑、清掉旧标记、审计带 legacy_claim');
+
   // ---------- 工具层：输出显式标注本地时区，且通过 draft-07 输出校验 ----------
   const regInvoke = await invokeMod.invokeByName('heartbeat_register', {
     interval_min: 5, action: 'invoke 注册冒烟', active_hours: ['09:00-18:00'], budget: 0.2,
@@ -266,9 +395,29 @@ try {
     { type: 'owner', id: 'owner' });
   ok('heartbeat_register/list 经统一 invoke 通过输出契约，time_zone 恒为 local');
 
+  // ⑥ claim 持久化：重启（关掉并重开 SQLite）后 claim 仍在，且仍能被识别为别人的过期认领
+  const restartBase = Date.parse('2026-12-09T15:00:00.000Z');
+  const restartHb = hb.registerHeartbeat({
+    tenantId: tenant, agentId: agent, intervalMin: 5, action: '重启后 claim 仍在冒烟',
+    now: restartBase, nextRunAt: restartBase,
+  });
+  let restartCrashCalls = 0;
+  hb.tickHeartbeats(restartBase, () => { restartCrashCalls++; return new Promise(() => {}); },
+    { holder: 'holder-before-restart' });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  const beforeRestartClaim = hb.getHeartbeat(tenant, restartHb.id).claim;
+  assert.equal(beforeRestartClaim.holder, 'holder-before-restart');
+
   closeDb(); initDb(dataRoot);
   assert.equal(hb.getHeartbeat(tenant, registered.id).runs, 1);
-  assert.equal(wait.getWait(tenant, canceled.wait_id).status, 'canceled'); ok('重启后等待与心跳次数/状态保持');
+  const afterRestartClaim = hb.getHeartbeat(tenant, restartHb.id).claim;
+  assert.ok(afterRestartClaim, 'claim 必须持久化：重启后仍在库里');
+  assert.equal(afterRestartClaim.holder, 'holder-before-restart');
+  assert.equal(afterRestartClaim.token, beforeRestartClaim.token);
+  assert.equal(afterRestartClaim.expires_at, beforeRestartClaim.expires_at);
+  assert.equal(afterRestartClaim.phase, 'triggered');
+  assert.equal(wait.getWait(tenant, canceled.wait_id).status, 'canceled');
+  ok('重启后等待与心跳次数/状态保持；崩溃 claim 的持有者/过期时间/阶段同样持久化');
   hb.stopHeartbeatScheduler(); wait.stopWaitExpiryScheduler();
   console.log(`\n[smoke-wait-heartbeat] ${passed} passed`);
 } finally { closeDb(); }
