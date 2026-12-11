@@ -45,16 +45,15 @@ const heartbeatOptionalProperties: Record<string, Schema> = {
   running: { type: 'boolean' },
   claim: {
     type: 'object',
-    description: '当前持久化 claim：崩溃后仍可从库/接口看到持有者与过期时间',
+    description: '当前持久化 claim：崩溃后仍可从库/接口看到持有者与过期时间（不含执行令牌）',
     properties: {
       holder: str('认领持有者（进程 pid@主机#启动时刻 或显式注入的标识）'),
-      token: str('本次认领令牌'),
       expires_at: str('claim 过期时间（ISO8601）；过期后由下一个 tick 回收并写审计'),
       cycle_at: str('该 claim 消费的周期（认领时的 next_run_at）'),
       phase: { type: 'string', enum: ['started', 'triggered'], description: 'started=已认领未触发；triggered=触发已开始（回收不再重跑）' },
       legacy: { type: 'boolean', description: '旧库把 claim 编码在 last_error 中时的兼容标记' },
     },
-    required: ['holder', 'token', 'expires_at', 'cycle_at', 'phase'],
+    required: ['holder', 'expires_at', 'cycle_at', 'phase'],
     additionalProperties: false,
   },
   disabled_reason: { type: ['string', 'null'] },

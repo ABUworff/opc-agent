@@ -76,22 +76,25 @@ export interface HeartbeatRecord {
   updated_at: string;
   running?: boolean;
   /** 当前持久化 claim（存在时才出现）：崩溃后仍可从库/接口观测持有者与过期时间。 */
-  claim?: HeartbeatClaim | null;
+  claim?: PublicHeartbeatClaim | null;
   disabled_reason?: string | null;
 }
 
 /**
- * 一次 tick 的认领凭据（持久化在 heartbeats.claim_* 列）。
- * cycle_at 是认领时点的 next_run_at，即“本次被消费的周期”；phase 记录崩溃发生在哪个阶段。
+ * 对外可见的 claim 视图：**不含令牌**。
+ * 令牌是执行期凭据，字段名带 token 会被输出敏感扫描判成 SECRET_FIELD 而阻断整条工具输出，
+ * 观测只需要“谁持有 + 何时过期 + 哪个周期 + 什么阶段”。
  */
-export interface HeartbeatClaim {
+export interface PublicHeartbeatClaim {
   holder: string;
-  token: string;
   expires_at: string;
   cycle_at: string;
   phase: 'started' | 'triggered';
-  /** 旧库里 claim 存在 last_error 中（无阶段信息），按已触发处理以避免重复触发。 */
   legacy?: boolean;
+}
+
+export interface HeartbeatClaim extends PublicHeartbeatClaim {
+  token: string;
 }
 
 export interface HeartbeatMutationResult extends HeartbeatRecord {
@@ -110,7 +113,7 @@ export interface TickResult {
   next_run_at: string;
   error?: string;
   reason?: string;
-  claim?: HeartbeatClaim | null;
+  claim?: PublicHeartbeatClaim | null;
   result?: unknown;
 }
 
@@ -370,9 +373,10 @@ function mapRow(row: HeartbeatRow): HeartbeatRecord {
   };
 }
 
-function publicClaim(claim: HeartbeatClaim): HeartbeatClaim {
-  const { legacy, ...rest } = claim;
-  return legacy ? { ...rest, legacy } : rest;
+function publicClaim(claim: HeartbeatClaim): PublicHeartbeatClaim {
+  const { token, ...rest } = claim;
+  void token;
+  return rest;
 }
 
 function parseJsonArray(value: string): string[] {

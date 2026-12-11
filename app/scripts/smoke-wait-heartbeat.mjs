@@ -281,9 +281,19 @@ try {
   assert.equal(claimedHb.claim.expires_at, new Date(crashBase + CLAIM_TTL).toISOString(), 'claim 必须带过期时间');
   assert.equal(claimedHb.claim.cycle_at, new Date(crashBase).toISOString(), 'claim 必须记下被消费的周期');
   assert.equal(claimedHb.claim.phase, 'triggered', '触发已开始，阶段必须落库为 triggered');
-  assert.equal(claimedHb.claim.token.startsWith('claim_'), true);
+  assert.equal(claimedHb.claim.token, undefined, '对外 claim 视图不得带执行令牌（否则触发输出敏感扫描）');
   assert.equal(claimedHb.runs, 0, '崩溃的 tick 没有写 runs');
-  ok(`崩溃 tick 留下持久化 claim：holder=${claimedHb.claim.holder}、expires_at 与周期/阶段齐全`);
+  // claim 必须能从工具契约看到（draft-07 输出校验同时验证 schema 已声明该字段）
+  const listWithClaim = await invokeMod.invokeByName('heartbeat_list', { limit: 50 }, {
+    sessionId: sid, tenantId: tenant, tenantDir: path.join(dataRoot, 'tenants', tenant),
+    trustedInternal: true, agentId: agent, maxRetries: 0,
+  });
+  assert.equal(listWithClaim.ok, true, JSON.stringify(listWithClaim).slice(0, 400));
+  const listedClaim = listWithClaim.output.heartbeats.find((h) => h.id === crashHb.id)?.claim;
+  assert.equal(listedClaim.holder, 'holder-crash');
+  assert.equal(listedClaim.phase, 'triggered');
+  assert.equal(listedClaim.expires_at, new Date(crashBase + CLAIM_TTL).toISOString());
+  ok(`崩溃 tick 留下持久化 claim：holder=${claimedHb.claim.holder}、expires_at 与周期/阶段齐全，并经 heartbeat_list 输出契约可见`);
 
   // ② 未过期：第二个 tick 仍然 busy，不能被误回收
   let postCrashCalls = 0;
@@ -295,9 +305,12 @@ try {
   assert.equal(busyResult.claim.holder, 'holder-crash');
   assert.equal(busyTick.recovered, 0, '未过期不得回收');
   assert.equal(postCrashCalls, 0, '未过期 claim 不得触发');
-  assert.equal(hb.getHeartbeat(tenant, crashHb.id).claim.token, claimedHb.claim.token, '未过期 claim 不得被改写');
+  const untouched = hb.getHeartbeat(tenant, crashHb.id);
+  assert.equal(untouched.claim.holder, 'holder-crash', '未过期 claim 的持有者不得被改写');
+  assert.equal(untouched.claim.expires_at, claimedHb.claim.expires_at, '未过期 claim 的过期时间不得被改写');
+  assert.equal(untouched.claim.cycle_at, claimedHb.claim.cycle_at, '未过期 claim 的周期不得被改写');
   assert.equal(claimAudits().length, 0, '未过期不得写回收审计');
-  ok('未过期 claim：第二个 tick 仍返回 busy，持有者/令牌不变且不写回收审计');
+  ok('未过期 claim：第二个 tick 仍返回 busy，持有者/过期时间/周期不变且不写回收审计');
 
   // ③ 到期：下一个 tick 回收 → 写审计 → 同一周期只触发一次
   const expireAt = crashBase + CLAIM_TTL + 1000;
