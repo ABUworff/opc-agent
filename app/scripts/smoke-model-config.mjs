@@ -235,7 +235,8 @@ try {
     assert.equal(saved.body.status.provider, 'openai-compatible');
     // 设置页表单回填所需的字段：整段 baseUrl + 模型参数 + 是否已存密钥（永不回密钥本身）。
     assert.equal(saved.body.status.baseUrl, `${stub.base_url}/ok_probe`, '状态必须回传完整 baseUrl 供表单回填');
-    assert.equal(saved.body.status.hasKey, true, '只回布尔，不回密钥');
+    assert.equal(typeof saved.body.status.hasKey, 'boolean', 'hasKey 只回布尔，不回掩码/长度');
+    assert.equal(saved.body.status.hasKey, true);
     assert.equal(saved.body.status.egressAck, true);
     assert.equal(saved.body.status.timeoutMs, 15000);
     assert.equal(saved.body.status.maxOutputTokens, 1024);
@@ -658,6 +659,23 @@ try {
       assert.equal(cipherText.includes(secret), false, `keys/model-key.bin 不得含明文 ${secret.slice(0, 12)}…`);
     }
     assert.equal(cipherText.includes('sk-'), false, '密文里不该出现任何 sk- 前缀片段');
+    // 完整 baseUrl（含路径）只回给本机 renderer：trace / 审计 / 平台事件里只能有主机名。
+    const savedBaseUrl = readConfigFile().baseUrl;
+    const urlPath = new URL(savedBaseUrl).pathname;
+    assert.ok(urlPath && urlPath.length > 1, `测试端点应带路径：${savedBaseUrl}`);
+    for (const table of ['traces', 'audit_log', 'platform_events', 'budget_usage', 'agent_runs']) {
+      const hits = scanTablesFor(urlPath).filter((h) => h.startsWith(`${table}=`));
+      assert.deepEqual(hits, [], `${table} 不得出现完整端点 URL 的路径（只允许主机名）：${hits.join(', ')}`);
+    }
+    // 负向对照：主机名确实在 trace 里，证明上面“路径 0 命中”不是扫描空转。
+    const hostHits = scanTablesFor(`127.0.0.1:${stub.port}`).filter((h) => h.startsWith('traces='));
+    assert.ok(hostHits.length > 0, 'trace 里应当留有端点主机名（否则说明扫描没生效）');
+    // 状态响应只给本机 renderer：既有完整 baseUrl 供表单回填，也只有布尔 hasKey。
+    const statusForLeak = await getStatus();
+    assert.equal(typeof statusForLeak.hasKey, 'boolean');
+    assert.equal(statusForLeak.baseUrl, savedBaseUrl);
+    assert.equal(JSON.stringify(statusForLeak).includes(API_KEY), false, '状态响应不得含密钥');
+
     // 令牌不放 health、不进日志文件：health 响应里搜不到当前令牌。
     const health = await request('GET', '/api/health');
     assert.equal(health.status, 200);
