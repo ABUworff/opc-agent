@@ -94,6 +94,313 @@
     return '今天的作业已处理完';
   }
 
+  /* ── 真实数据：主窗主体 ──
+     消息页主体直接消费三个只读接口：/api/sessions、/api/artifacts、/api/reviews。
+     一律走 preload 桥（window.opc.platform），renderer 不自己拼后端端口，
+     tenant_id 的拼法照 platform.js。
+     四种状态各自一段文案，互不复用：加载中 / 请求失败 / 后端未连 / 真的没有数据。 */
+  var LIVE = {
+    tenant: 'local',
+    autoPick: false,                            // 首次加载成功后自动把主区切到真实会话
+    phase: 'loading',                           // loading | ok | empty | offline | error
+    error: { code: '', message: '' },
+    version: '',
+    sessions: [],
+    sid: '',                                    // 主区当前展示的 session
+    body: 'idle',                               // idle | loading | ok | error（产物 + 复核）
+    bodyError: { code: '', message: '' },
+    files: [],
+    reviews: [],
+    seq: 0,
+    bodySeq: 0
+  };
+  var LIVE_STATUS = { created: '已建立', running: '执行中', awaiting_review: '待复核', completed: '已完成', failed: '已失败', paused: '已暂停' };
+  var LIVE_TYPE = { draft: '内容草稿', lead: '目标客户', opener: '开场句' };
+  var LIVE_REVIEW = { pending: ['待复核', 'gray'], approved: ['已批准', 'jade'], rejected: ['已打回', 'danger'] };
+
+  function isLiveConv(id) { return id === 'live'; }
+  function liveReady() { return !!(window.opc && typeof window.opc.platform === 'function'); }
+  function liveTenant() {
+    try { return localStorage.getItem('opc-live-tenant') || 'local'; } catch (e) { return 'local'; }
+  }
+  /* 与 platform.js 同一套拼法：查询串后面挂 tenant_id */
+  function liveApi(pathname) {
+    var sep = pathname.indexOf('?') >= 0 ? '&' : '?';
+    return window.opc.platform(pathname + sep + 'tenant_id=' + encodeURIComponent(LIVE.tenant));
+  }
+  function errCode(e) {
+    if (!e) return '';
+    if (e.code) return String(e.code);
+    var m = /(E_[A-Z0-9_]+)/.exec(String(e.message || e));
+    return m ? m[1] : '';
+  }
+  function errInfo(e) {
+    return { code: errCode(e), message: String((e && e.message) || e || '未知错误') };
+  }
+  /* 桥接连不上：后端进程没起来、或端口不对。和「后端回了 5xx」必须分开报。 */
+  function errOffline(e) { return /^E_BRIDGE_(UNREACHABLE|TIMEOUT)$/.test(errCode(e)); }
+
+  function liveSession(sid) {
+    for (var i = 0; i < LIVE.sessions.length; i++) {
+      if (String(LIVE.sessions[i].session_id) === String(sid)) return LIVE.sessions[i];
+    }
+    return null;
+  }
+  function liveTitle(s) { return s && s.session_id ? '会话 #' + String(s.session_id).slice(0, 8) : '真实会话'; }
+  function liveStatusText(st) { return LIVE_STATUS[st] || (st ? String(st) : '—'); }
+  function liveClock(iso) {
+    var t = String(iso || '');
+    return t ? t.slice(5, 16).replace('T', ' ') : '—';
+  }
+  function livePending() {
+    var n = 0;
+    LIVE.reviews.forEach(function (r) { if (r && r.status === 'pending') n++; });
+    return n;
+  }
+  function liveRowsOf(list) { return Array.isArray(list) ? list : []; }
+
+  /* ---- 主区：状态块 ---- */
+  /* data-live 同时是断言锚点：四种状态各自一个值，文案不共用 */
+  function liveStateHtml(kind, title, sub, opt) {
+    opt = opt || {};
+    var alert = kind === 'error' || kind === 'offline';
+    return '<section class="live-state live-state--' + kind + '" data-live="' + kind + '" role="' + (alert ? 'alert' : 'status') + '"' +
+      (alert ? '' : ' aria-live="polite"') + '>' +
+      (kind === 'loading' ? '<span class="live-skel" aria-hidden="true"><i></i><i></i><i></i></span>' : '') +
+      '<div class="live-state-t">' + esc(title) + '</div>' +
+      (sub ? '<div class="live-state-s">' + esc(sub) + '</div>' : '') +
+      (opt.detail ? '<div class="live-state-d">' + esc(opt.detail) + '</div>' : '') +
+      (opt.retry ? '<button class="live-retry" type="button" data-act="live-reload">' + (kind === 'offline' ? '重试连接' : '重新加载') + '</button>' : '') +
+      '</section>';
+  }
+  function liveStreamHtml() {
+    var p = LIVE.phase;
+    if (p === 'loading' || p === 'idle') {
+      return liveStateHtml('loading', '正在读取真实数据…', '正在连接本机后端并拉取会话列表');
+    }
+    if (p === 'offline') {
+      return liveStateHtml('offline', '后端未连接', '真实数据来自本机后端；后端起来后这里会自动显示会话与产物。',
+        { retry: true, detail: LIVE.error.message });
+    }
+    if (p === 'error') {
+      return liveStateHtml('error', '真实数据加载失败', LIVE.error.message, { retry: true, detail: LIVE.error.code });
+    }
+    if (p === 'empty' || !LIVE.sid) {
+      return liveStateHtml('empty', '还没有内容。后端还没有业务会话。', '在右上「真实工作区」跑一条真实演习后，会话和产物会出现在这里。', { retry: true });
+    }
+    return liveSessionHtml();
+  }
+  function liveSessionHtml() {
+    var s = liveSession(LIVE.sid);
+    var head = '<section class="live-sess" data-live-sess="1">' +
+      '<div class="live-sess-h"><b>' + esc(liveTitle(s)) + '</b>' +
+      '<span class="live-tag">' + esc(liveStatusText(s && s.status)) + '</span>' +
+      '<span class="live-sess-t">' + esc(liveClock(s && (s.updated_at || s.created_at))) + '</span></div>' +
+      '<div class="live-sess-id">' + esc(LIVE.sid) + '</div>' +
+      (LIVE.body === 'ok' && LIVE.bodyError.message ? '<div class="live-warn">部分数据没读到：' + esc(LIVE.bodyError.message) + '</div>' : '') +
+      '</section>';
+    if (LIVE.body === 'loading' || LIVE.body === 'idle') {
+      return head + liveStateHtml('loading', '正在读取这个会话的产物与复核…', '');
+    }
+    if (LIVE.body === 'error') {
+      return head + liveStateHtml('error', '产物与复核读取失败', LIVE.bodyError.message, { retry: true, detail: LIVE.bodyError.code });
+    }
+    var cards = liveCards();
+    if (!cards.length) {
+      return head + liveStateHtml('empty-session', '这个会话还没有产物。', '部门链没跑完或产物还没落盘；跑完一次真实演习后这里会出现产物卡片与复核状态。', { retry: true });
+    }
+    return head + '<div class="live-cards">' + cards.map(liveCardHtml).join('') + '</div>';
+  }
+  /* 产物清单（manifest.files）与复核行按产物路径合并：一份产物一张卡，状态取复核状态。
+     复核行的 item_key 是「派活 seq + task_index」，和清单里的 type 不同名，所以不能按 key 配。 */
+  function liveBase(p) { return String(p || '').split(/[\\/]/).pop() || ''; }
+  function liveNorm(p) { return String(p || '').replace(/\\/g, '/').toLowerCase(); }
+  function liveCards() {
+    var files = liveRowsOf(LIVE.files).map(function (f) {
+      return {
+        path: String(f.path || ''), type: String(f.type || ''),
+        bytes: Number(f.bytes) || 0, missing: !!f.missing, review: null
+      };
+    });
+    var byPath = {};
+    files.forEach(function (c) { if (c.path) byPath[liveNorm(c.path)] = c; });
+    var extra = [];
+    liveRowsOf(LIVE.reviews).forEach(function (r) {
+      if (!r || !r.item_key) return;
+      var path = String(r.artifact_path || '');
+      var hit = byPath[liveNorm(path)] || null;
+      if (!hit) {
+        var base = liveBase(path);
+        for (var i = 0; i < files.length && !hit; i++) if (base && liveBase(files[i].path) === base) hit = files[i];
+      }
+      if (hit) { hit.review = r; if (!hit.path) hit.path = path; return; }
+      /* 清单丢了（重启后没有 manifest）但复核记录还在：这一份仍然出卡 */
+      extra.push({ path: path, type: String(r.item_key), bytes: 0, missing: false, review: r });
+    });
+    return files.concat(extra);
+  }
+  function liveCardHtml(c) {
+    var rv = c.review;
+    var st = LIVE_REVIEW[rv && rv.status] || ['未复核', 'gray'];
+    var name = liveBase(c.path) || c.type || '产物';
+    return '<article class="live-card" data-live-card="' + esc(name) + '" data-review="' + esc((rv && rv.status) || 'none') + '">' +
+      '<header class="live-card-h"><span class="chip">' + esc(LIVE_TYPE[c.type] || c.type || '产物') + '</span>' +
+      '<span class="live-file">' + esc(name) + '</span>' +
+      '<span class="stamp ' + st[1] + '">' + st[0] + '</span></header>' +
+      '<div class="live-card-b">' +
+      '<div class="live-kv"><span>产物</span><code>' + esc(c.path || '—') + '</code></div>' +
+      (c.bytes ? '<div class="live-kv"><span>字节</span><code>' + c.bytes + '</code></div>' : '') +
+      (c.missing ? '<div class="live-warn">文件已不在磁盘上（清单标记缺失）</div>' : '') +
+      (rv ? '<div class="live-kv"><span>复核编号</span><code>' + esc(rv.item_key) + '</code></div>' : '') +
+      (rv && rv.review_path ? '<div class="live-kv"><span>复核文件</span><code>' + esc(rv.review_path) + '</code></div>' : '') +
+      (rv && rv.reviewer_reason ? '<div class="live-note">理由：' + esc(rv.reviewer_reason) + '</div>' : '') +
+      (rv ? '' : '<div class="live-note">这份产物还没进复核。</div>') +
+      '</div></article>';
+  }
+  function liveRenderStream(mode) {
+    var el = $('stream'), top = el.scrollTop;
+    el.innerHTML = '<div class="grid-wrap"><div class="grid">' + liveStreamHtml() + '</div></div>';
+    /* 右尺是按「会话里的一条内容」量的，真实区没有条目可量：清掉并收起 */
+    var loc = $('loc');
+    if (loc) { loc.hidden = true; loc.innerHTML = ''; }
+    LOC.blocks = []; LOC.rows = []; LOC.byItem = {}; LOC.active = -1; LOC.on = -1;
+    syncSpacer();
+    if (mode === 'top') el.scrollTop = 0;
+    else if (mode === 'bottom') el.scrollTop = el.scrollHeight;
+    else el.scrollTop = top;
+  }
+
+  /* ---- 左侧会话列表：真实会话排在最上面 ---- */
+  function liveRowNote(text, retry) {
+    if (!retry) return '<div class="live-row-note">' + esc(text) + '</div>';
+    return '<button class="live-row-note live-row-retry" type="button" data-act="live-reload">' + esc(text) + '</button>';
+  }
+  function liveListHtml() {
+    var h = '<div class="grp">真实会话</div>';
+    var p = LIVE.phase;
+    if (p === 'loading' || p === 'idle') return h + liveRowNote('读取中…');
+    if (p === 'offline') return h + liveRowNote('后端未连接 · 点此重试', true);
+    if (p === 'error') return h + liveRowNote('读取失败：' + (LIVE.error.code || LIVE.error.message) + ' · 重试', true);
+    if (p === 'empty' || !LIVE.sessions.length) return h + liveRowNote('暂无业务会话', true);
+    var q = ui.query.trim().toLowerCase();
+    var rows = LIVE.sessions.filter(function (s) {
+      if (!q) return true;
+      return liveTitle(s).toLowerCase().indexOf(q) >= 0 || String(s.session_id).toLowerCase().indexOf(q) >= 0;
+    });
+    if (!rows.length) return h + liveRowNote('没有匹配的真实会话');
+    return h + rows.map(liveRowHtml).join('');
+  }
+  function liveRowHtml(s) {
+    var sid = String(s.session_id);
+    var on = isLiveConv(ui.conv) && LIVE.sid === sid;
+    var pend = on ? livePending() : 0;
+    return '<button class="row live' + (on ? ' on' : '') + '" type="button" data-live-sid="' + esc(sid) + '">' +
+      '<span class="rav ' + (pend ? 'seal' : 'blue') + '" aria-hidden="true">会</span>' +
+      '<span class="t">' + esc(liveTitle(s)) + '</span>' +
+      '<span class="tag">' + esc(liveStatusText(s.status)) + '</span>' +
+      '<span class="n' + (pend ? ' hot' : '') + '">' + (pend || '') + '</span>' +
+      '<span class="s">' + esc(liveClock(s.updated_at || s.created_at)) + (pend ? ' · ' + pend + ' 条待复核' : '') + '</span></button>';
+  }
+
+  /* ---- 打开 / 刷新 ---- */
+  function openLive(sid) {
+    sid = String(sid || '');
+    ui.conv = 'live';
+    ui.cur = null;
+    ui.detail = null;
+    ui.form = {};
+    if (!sid) { render('top'); return; }
+    if (LIVE.sid === sid && LIVE.body === 'ok') { render('top'); return; }
+    LIVE.sid = sid;
+    render('top');
+    liveLoadSession(sid);
+  }
+  function liveReload() {
+    if (!liveReady()) { liveBridgeMissing(); return; }
+    liveLoad();
+  }
+  function liveBridgeMissing() {
+    LIVE.phase = 'offline';
+    LIVE.error = { code: 'E_BRIDGE_MISSING', message: 'preload 桥接未就绪：主窗需要由 Electron 启动' };
+    render('keep');
+  }
+  async function liveLoad() {
+    if (!liveReady()) { liveBridgeMissing(); return; }
+    var seq = ++LIVE.seq;
+    LIVE.tenant = liveTenant();
+    LIVE.phase = 'loading';
+    LIVE.error = { code: '', message: '' };
+    render('keep');
+    var data = null, sessErr = null;
+    try { data = await liveApi('/api/sessions'); } catch (e) { sessErr = e; }
+    if (seq !== LIVE.seq) return;
+    if (sessErr) {
+      var info = errInfo(sessErr);
+      var offline = errOffline(sessErr);
+      /* 会话列表读不到：再看一眼连接探针，把「后端未连」和「接口报错」分成两句话 */
+      if (!offline) {
+        try { await window.opc.health(); } catch (e2) {
+          if (errOffline(e2)) { offline = true; info = errInfo(e2); }
+        }
+        if (seq !== LIVE.seq) return;
+      }
+      LIVE.error = info;
+      LIVE.phase = offline ? 'offline' : 'error';
+      render('keep');
+      return;
+    }
+    LIVE.sessions = liveRowsOf(data && data.sessions ? data.sessions : []);
+    if (!LIVE.sessions.length) {
+      LIVE.phase = 'empty';
+      LIVE.sid = '';
+      LIVE.files = []; LIVE.reviews = []; LIVE.body = 'idle';
+      render('keep');
+      return;
+    }
+    LIVE.phase = 'ok';
+    var keep = LIVE.sid && liveSession(LIVE.sid);
+    if (!keep) LIVE.sid = String(LIVE.sessions[0].session_id);
+    if (LIVE.autoPick) { LIVE.autoPick = false; ui.conv = 'live'; }
+    render('keep');
+    liveLoadSession(LIVE.sid);
+  }
+  async function liveLoadSession(sid) {
+    if (!sid) return;
+    var seq = ++LIVE.bodySeq;
+    LIVE.body = 'loading';
+    LIVE.bodyError = { code: '', message: '' };
+    render('keep');
+    var art = null, artErr = null, rev = null, revErr = null;
+    try { art = await liveApi('/api/artifacts?session_id=' + encodeURIComponent(sid)); } catch (e) { artErr = e; }
+    try { rev = await liveApi('/api/reviews?session_id=' + encodeURIComponent(sid)); } catch (e) { revErr = e; }
+    if (seq !== LIVE.bodySeq || String(sid) !== LIVE.sid) return;
+    var manifest = art && art.result && art.result.manifest ? art.result.manifest : null;
+    var files = manifest && Array.isArray(manifest.files) ? manifest.files : [];
+    var rows = rev && Array.isArray(rev.reviews) ? rev.reviews : [];
+    LIVE.files = files;
+    LIVE.reviews = rows;
+    /* 404 E_ARTIFACT_NOT_FOUND 是「这个会话还没有产物」，不是读取失败 */
+    var artFatal = !!artErr && errCode(artErr) !== 'E_ARTIFACT_NOT_FOUND';
+    var hasData = files.length > 0 || rows.length > 0;
+    if (!hasData && (artFatal || revErr)) {
+      LIVE.body = 'error';
+      LIVE.bodyError = errInfo(artFatal ? artErr : revErr);
+    } else {
+      LIVE.body = 'ok';
+      LIVE.bodyError = artFatal ? errInfo(artErr) : (revErr ? errInfo(revErr) : { code: '', message: '' });
+    }
+    render('keep');
+  }
+  function liveBoot() {
+    LIVE.tenant = liveTenant();
+    LIVE.autoPick = true;
+    /* 主区跟证据面板认同一个 session：面板记在 localStorage 里的那个优先，其次才是最近的 */
+    var want = '';
+    try { want = localStorage.getItem('opc-live-session') || ''; } catch (e) { want = ''; }
+    LIVE.sid = want;
+    liveLoad();
+  }
+
   /* ── 会话列表 ── */
   /* 头像可自定义：staff / dept / conv 上的 avatar 字段给图片地址就用图片；否则按 color + 首字 */
   function avatarHtml(conv, name) {
@@ -141,8 +448,9 @@
       });
       html += '<div class="grp">' + g.label + '</div>' + rows.map(function (r) { return r.html; }).join('');
     });
-    $('rows').innerHTML = html || '<div class="no-match">没有匹配的部门或员工</div>';
-    var total = totalPending();
+    /* 真实会话排在最上面：主区打开的会话和这里的高亮永远一致 */
+    $('rows').innerHTML = liveListHtml() + (html || '<div class="no-match">没有匹配的部门或员工</div>');
+    var total = totalPending() + livePending();
     $('navBadge').textContent = total;
     $('navBadge').hidden = total === 0 || !ui.badge;
     $('listPending').textContent = total;
@@ -151,9 +459,23 @@
     if (listDuty) listDuty.textContent = onDutyCount() + ' / ' + slotCount();
   }
 
+  /* 真实会话的头部：只读，右侧只给一个重新读取的口子；快捷胶囊属于演示会话，这里清空 */
+  function liveHead() {
+    var s = liveSession(LIVE.sid);
+    $('chatHead').innerHTML = '<h1>' + esc(liveTitle(s)) + '</h1>' +
+      '<span class="tag">真实数据 · 只读</span>' +
+      '<span class="sub">' + esc(liveStatusText(s && s.status)) + (s ? ' · ' + esc(liveClock(s.updated_at || s.created_at)) : '') + '</span>' +
+      '<span class="c-h-r"><button class="hd-detail" type="button" data-act="live-reload" title="重新读取会话、产物与复核">' +
+      '<span>刷新</span></button></span>';
+    var ql = $('qLayer');
+    if (ql) ql.innerHTML = '';
+  }
+
   /* ── 会话头部与输入框 ── */
   function renderHead() {
     var conv = D.convs[ui.conv];
+    /* 主区只要显示的是真实数据（含加载/失败/未连），头部就跟真实数据走，刷新口一直可用 */
+    if (isLiveConv(ui.conv) || LIVE.phase !== 'ok') { liveHead(); return; }
     if (!conv) return;
     var h = '';
     if (conv.type === 'emp') {
@@ -196,6 +518,17 @@
   function renderComposer() {
     var conv = D.convs[ui.conv];
     var layer = $('composerLayer'), say = $('say');
+    /* 真实会话是只读证据区：不挂输入框，避免把要求发进一个不存在的会话 */
+    if (!conv) {
+      layer.hidden = true;
+      say.disabled = true;
+      $('ctxName').textContent = liveTitle(liveSession(LIVE.sid));
+      $('ctxAv').textContent = '会';
+      $('budget').textContent = D.budget + '%';
+      autosize();
+      syncSend();
+      return;
+    }
     var nobody = conv.type === 'dept' && !deptOf(conv.dept).members.length;
     layer.hidden = conv.type === 'notice';
     say.disabled = nobody || conv.type === 'notice';
@@ -438,11 +771,13 @@
     var el = $('stream'), top = el.scrollTop;
     /* 办公室 / 看板 / 设置页：会话区是隐藏的，不要留一份重复 DOM（重复 id、键盘快捷键会打到看不见的卡上） */
     if (ui.page !== 'chat') { el.innerHTML = ''; return; }
+    /* 真实数据：主体先看数据状态（加载 / 失败 / 未连 / 真空），就绪后按选中会话出产物与复核 */
+    if (LIVE.phase !== 'ok' || isLiveConv(ui.conv)) { liveRenderStream(mode); return; }
     var conv = D.convs[ui.conv];
     var head = '';
     if (conv.hasCards && !countOf(conv).pending) head = '<div class="none">今天没有要你拍板的事 · 下次作业 09:00</div>';
     var items = conv.items, html = '', i = 0;
-    if (!items.length) html = '<div class="none">还没有内容。真实数据接入后会显示在这里。</div>';
+    if (!items.length) html = '<div class="none">系统通知暂无条目。</div>';
     while (i < items.length) {
       if (items[i].t === 'card') {
         var j = i; while (j < items.length && items[j].t === 'card') j++;
@@ -611,6 +946,8 @@
     var cRect = chat.getBoundingClientRect(), sRect = stream.getBoundingClientRect();
     var grid = stream.querySelector('.grid');
     if (!grid) { el.hidden = true; return; }
+    /* 真实数据主体没有「一条内容」可量：没刻度就不显示这把尺 */
+    if (!LOC.blocks.length) { el.hidden = true; el.innerHTML = ''; return; }
     if (zpx(cRect.width) < 780) { el.hidden = true; return; }
     var gRect = grid.getBoundingClientRect();
     var cols = getComputedStyle(grid).gridTemplateColumns.split(' ').map(parseFloat);
@@ -1342,7 +1679,9 @@
   }
   function toggleDetail() {
     if (ui.detail) { closeDetail(); return; }
-    var id = ui.cur || (firstPending(D.convs[ui.conv]) || {}).id;
+    var conv = D.convs[ui.conv];
+    if (!conv) { toast('真实数据会话是只读的，右栏详情只对演示会话里的卡片开放'); return; }
+    var id = ui.cur || (firstPending(conv) || {}).id;
     if (!id) { toast('这个会话里没有可看的卡片'); return; }
     openDetail(id);
   }
@@ -2159,6 +2498,8 @@
     renderDetail();
   }
   function openConv(id) {
+    /* 真实会话不是演示会话：不进 D.convs，走自己那条只读渲染路径 */
+    if (isLiveConv(id)) { openLive(LIVE.sid); return; }
     if (!D.convs[id]) id = Object.keys(D.convs)[0];
     if (!id || !D.convs[id]) return;
     ui.conv = id;
@@ -2299,9 +2640,12 @@
       else if (a === 'attach') { toast('附件上传不在本次精修范围'); }
       else if (a === 'rule') { toast('硬规矩：批准 ≠ 发出，系统不代发，发出由你点'); }
       else if (a === 'grid') { ui.quick = false; setGrid(!$('app').classList.contains('grid-on')); }
+      else if (a === 'live-reload') { liveReload(); }
       else { act(t.dataset.id, a); }
       return;
     }
+    var liveRow = e.target.closest('[data-live-sid]');
+    if (liveRow) { openLive(liveRow.dataset.liveSid); return; }
     var row = e.target.closest('[data-conv]');
     if (row) { openConv(row.dataset.conv); return; }
     var card = e.target.closest('[data-card]');
@@ -2506,5 +2850,8 @@
   syncFromSettingsWindow();
   initGrid();
   $('app').setAttribute('data-page', ui.page);
+  /* 真实数据先置成「加载中」再首绘：绝不能让空态先闪一下 */
+  LIVE.phase = 'loading';
+  liveBoot();
   openConv(firstConv);
 })();
