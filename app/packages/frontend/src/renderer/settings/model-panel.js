@@ -460,6 +460,9 @@
 
   /** 首次进入时拉一次；之后由用户点「重新读取」或保存/清除后刷新。 */
   function ensureLoaded(ctx) {
+    /* 没有主进程桥接就不拉：loadStatus 会同步回调 onDone → rerender → renderPage → ensureLoaded，
+       而这条路上 loaded 永远置不上真，于是无限递归爆栈（静态打开设置页时整页白屏）。 */
+    if (!hasBridge("getModelConfig")) return;
     if (STATE.loaded || STATE.busy) return;
     loadStatus(ctx, function () { ctx.rerender(); });
   }
