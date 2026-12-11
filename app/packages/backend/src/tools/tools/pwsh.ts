@@ -58,6 +58,16 @@ export const tool: ToolDefinition<In, Out> = {
     { code: 'E_COMMAND_FAILED', meaning: '命令无法启动或执行失败（没有退出码）' },
   ],
   retryable: false,
+  family: 'command',
+  risk: 'high',
+  sideEffects: 'execution',
+  idempotent: false,
+  approval: 'policy',
+  rateLimit: { per_minute: 60, concurrency: 2 },
+  timeoutMs: 60_000,
+  exposures: ['agent', 'http', 'internal'],
+  permissions: ['command.exec'],
+  limits: { max_output_bytes: 1024 * 1024, max_timeout_ms: 120_000 },
   run: async (input) => {
     const command = input.command;
     if (!COMMAND_ALLOWLIST.has(command)) {

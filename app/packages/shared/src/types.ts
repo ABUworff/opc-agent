@@ -27,6 +27,13 @@ export type Shard =
   | 'memory'
   | 'tools'
   | 'data'
+  | 'org'
+  | 'communication'
+  | 'tasks'
+  | 'runtime'
+  | 'swarm'
+  | 'extensions'
+  | 'network'
   | 'system';
 
 export interface Session {
@@ -73,6 +80,8 @@ export interface TraceRecord {
   latency_ms: number;
   ok: boolean;
   at: string;
+  agent_id?: string | null;
+  run_id?: string | null;
 }
 
 export interface MemoryRecord {
@@ -88,6 +97,14 @@ export interface ToolContext {
   tenantId: TenantId;
   tenantDir: string;
   emit: (type: string, payload: unknown) => void;
+  /** 已鉴权调用者；旧内部流程未传时由 invoke 标记为 system/internal */
+  actor?: import('./tool-governance.js').ToolActor;
+  agentId?: string | null;
+  runId?: string | null;
+  /** 内部固定工作流/可信适配器，不等同于 Agent 授权绕过租户校验 */
+  trustedInternal?: boolean;
+  /** 审批通过的规范化动作绑定，仅供审批恢复使用 */
+  approvalId?: string | null;
 }
 
 /** 工具定义（工具规范 v1.0 §3） */
@@ -100,5 +117,19 @@ export interface ToolDefinition<I = unknown, O = unknown> {
   outputSchema: object;
   errors: Array<{ code: string; meaning: string }>;
   retryable: boolean;
+  /** 新增治理元数据；注册表会补全默认值，启动自检可导出完整目录 */
+  family?: string;
+  risk?: import('./tool-governance.js').ToolRisk;
+  sideEffects?: import('./tool-governance.js').ToolGovernance['sideEffects'];
+  idempotent?: boolean;
+  approval?: import('./tool-governance.js').ToolApproval;
+  rateLimit?: import('./tool-governance.js').ToolRateLimit;
+  timeoutMs?: number;
+  exposures?: import('./tool-governance.js').ToolExposure[];
+  permissions?: string[];
+  limits?: Record<string, number | string | boolean>;
+  examples?: Array<{ input: unknown; output?: unknown; description?: string }>;
+  /** 可选的动作级审批判定；未提供时使用 risk/approval 的工具级策略。 */
+  needsApproval?: (input: I, ctx: ToolContext) => boolean;
   run: (input: I, ctx: ToolContext) => Promise<O>;
 }

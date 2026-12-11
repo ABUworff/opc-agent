@@ -51,6 +51,7 @@ export async function handleMemoryMessage(
         tenantDir: tenantMemoryDir(getDb().dataRoot, tenantId),
         internalAgent: 'memory',
         shard: 'memory',
+        trustedInternal: true,
         maxRetries: 0,
       });
       if (!invoked.ok) throw new Error(`${invoked.error.code}: ${invoked.error.message}`);

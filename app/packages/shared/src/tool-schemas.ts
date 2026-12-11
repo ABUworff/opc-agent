@@ -49,6 +49,40 @@ export const WriteOutput = Type.Object(
   withId('tool-write-output')
 );
 
+/* ---------- edit ---------- */
+export const EditInput = Type.Object(
+  {
+    path: Type.String({ minLength: 1, description: '绝对路径，必须在当前租户允许写入目录内' }),
+    old_string: Type.String({ minLength: 1, description: '待精确匹配的非空原文' }),
+    new_string: Type.String({ description: '替换后的文本，允许为空字符串（删除）' }),
+    replace_all: Type.Optional(Type.Boolean({
+      default: false,
+      description: 'false（默认）时 old_string 必须唯一；true 时替换全部匹配',
+    })),
+    expected_occurrences: Type.Optional(Type.Integer({
+      minimum: 1,
+      maximum: 100,
+      description: '非 replace_all 时期望为 1；replace_all 省略本字段表示替换全部，提供时实际次数必须严格相等',
+    })),
+  },
+  withId('tool-edit-input')
+);
+const EditDiffSummary = Type.Object({
+  lines_added: Type.Integer({ minimum: 0, description: '受影响的新增行数，不含正文' }),
+  lines_removed: Type.Integer({ minimum: 0, description: '受影响的删除行数，不含正文' }),
+}, { ...meta });
+export const EditOutput = Type.Object(
+  {
+    path: Type.String(),
+    replaced: Type.Integer({ minimum: 0, description: '本次实际替换次数；幂等重放为 0' }),
+    bytes_before: Type.Integer({ minimum: 0 }),
+    bytes_after: Type.Integer({ minimum: 0 }),
+    diff_summary: EditDiffSummary,
+    idempotent: Type.Optional(Type.Boolean({ description: '是否命中已应用结果的幂等重放' })),
+  },
+  withId('tool-edit-output')
+);
+
 /* ---------- glob ---------- */
 export const GlobInput = Type.Object(
   {
@@ -121,6 +155,9 @@ export const CuInput = Type.Object(
     target: Type.Optional(Type.String({ description: '控件名（细致）或坐标（通用）' })),
     args: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
     expectedWindow: Type.Optional(Type.String({ description: '前台窗口围栏' })),
+    permission: Type.Optional(Type.Union([
+      Type.Literal('disabled'), Type.Literal('readonly'), Type.Literal('manual'), Type.Literal('auto'),
+    ], { description: '只能在已授予级别内收紧，不能自行提升' })),
   },
   withId('tool-cu-input')
 );
@@ -131,6 +168,12 @@ export const CuOutput = Type.Object(
     window: Type.Optional(Type.String()),
     imagePath: Type.Optional(Type.String()),
     permission: Type.String({ description: '实际执行所用权限级别' }),
+    /** 产生结果的执行器：mock = 演习（非真机），relay-mcp = 真实 CU MCP。 */
+    adapter: Type.Optional(Type.Union([Type.Literal('mock'), Type.Literal('relay-mcp')], {
+      description: '执行器来源；mock 结果只代表链路跑通，不是真机操作成功。旧调用方可不读该字段',
+    })),
+    /** true = 演习结果（mock adapter），不得当作真实桌面状态或操作成功。 */
+    dry_run: Type.Optional(Type.Boolean({ description: 'mock 演习标记：结果非真机状态' })),
   },
   withId('tool-cu-output')
 );

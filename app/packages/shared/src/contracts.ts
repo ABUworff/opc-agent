@@ -15,6 +15,8 @@ export const HealthOutput = Type.Object(
     ok: Type.Boolean(),
     service: Type.Literal('opc-agent-backend'),
     version: Type.String(),
+    /** 当前后端实际使用的数据根；前端据此拒绝复用数据根不一致的后端。 */
+    data_root: Type.String(),
     node: Type.String(),
     time: Type.String(),
   },

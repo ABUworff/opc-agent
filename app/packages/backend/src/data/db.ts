@@ -8,6 +8,7 @@ import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { dbPath } from '@opc-agent/shared';
 import { DDL } from './schema.js';
+import { PLATFORM_DDL } from './platform-schema.js';
 
 let sqlite: Database.Database | null = null;
 let orm: ReturnType<typeof drizzle> | null = null;
@@ -72,6 +73,7 @@ function migrate(sqlite: Database.Database): void {
   if (!memoryCols.has('source_session_id')) sqlite.exec('ALTER TABLE memories ADD COLUMN source_session_id TEXT');
   if (!memoryCols.has('created_at')) sqlite.exec('ALTER TABLE memories ADD COLUMN created_at TEXT');
   if (!memoryCols.has('updated_at')) sqlite.exec('ALTER TABLE memories ADD COLUMN updated_at TEXT');
+  if (!memoryCols.has('deleted_at')) sqlite.exec('ALTER TABLE memories ADD COLUMN deleted_at TEXT');
   // 旧记录 created_at/updated_at 为空时用 at 回填，不丢数据。
   sqlite.exec('UPDATE memories SET created_at = COALESCE(created_at, at), updated_at = COALESCE(updated_at, at)');
   archiveAndMergeDuplicateMemories(sqlite);
@@ -151,6 +153,73 @@ function migrate(sqlite: Database.Database): void {
     );
     CREATE INDEX IF NOT EXISTS idx_write_idem_tenant ON write_idempotency(tenant_id, session_id);
   `);
+
+  // 通用 Agent 工具层：全部为新增表/索引，旧表结构与历史数据保持原样。
+  sqlite.exec(PLATFORM_DDL);
+  const traceCols = new Set(
+    sqlite.prepare('PRAGMA table_info(traces)').all().map((r) => String((r as { name: string }).name))
+  );
+  if (!traceCols.has('agent_id')) sqlite.exec('ALTER TABLE traces ADD COLUMN agent_id TEXT');
+  if (!traceCols.has('run_id')) sqlite.exec('ALTER TABLE traces ADD COLUMN run_id TEXT');
+  sqlite.exec('CREATE INDEX IF NOT EXISTS idx_traces_agent ON traces(tenant_id, agent_id, tool, at)');
+  const messageCols = new Set(
+    sqlite.prepare('PRAGMA table_info(messages)').all().map((r) => String((r as { name: string }).name)),
+  );
+  if (messageCols.size && !messageCols.has('from_user_id')) sqlite.exec('ALTER TABLE messages ADD COLUMN from_user_id TEXT');
+  ensureOwnerAndBuiltinAgents(sqlite);
+}
+
+/** 一期 owner 与四员工的幂等映射；不覆盖用户改过的名称、角色或授权。 */
+function ensureOwnerAndBuiltinAgents(sqlite: Database.Database): void {
+  const now = new Date().toISOString();
+  const insertUser = sqlite.prepare(`
+    INSERT OR IGNORE INTO users (id, tenant_id, name, role, preferences, created_at)
+    VALUES (?, ?, ?, 'owner', '{}', ?)
+  `);
+  const insertAgent = sqlite.prepare(`
+    INSERT OR IGNORE INTO agents
+      (id, tenant_id, name, name_key, role, autonomy, status, memory_scope,
+       created_by, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, 'active', 'tenant', 'system', ?, ?)
+  `);
+  const tenants = sqlite.prepare("SELECT DISTINCT tenant_id FROM sessions WHERE tenant_id NOT LIKE 'probe-%'").all() as Array<{ tenant_id: string }>;
+  // 新租户在首次请求时由 tenant.ensureTenant 调 provisionTenant；这里只迁移已有租户。
+  for (const { tenant_id: tenantId } of tenants) {
+    provisionTenant(sqlite, tenantId, now, { insertUser, insertAgent });
+  }
+}
+
+/** 为任意新建/已有租户补齐 owner 与内置员工；幂等且不重置授权。 */
+export function provisionTenant(
+  sqlite: Database.Database,
+  tenantId: string,
+  now = new Date().toISOString(),
+  stmts?: {
+    insertUser: Database.Statement;
+    insertAgent: Database.Statement;
+  },
+): void {
+  const insertUser = stmts?.insertUser ?? sqlite.prepare(`
+    INSERT OR IGNORE INTO users (id, tenant_id, name, role, preferences, created_at)
+    VALUES (?, ?, ?, 'owner', '{}', ?)
+  `);
+  const insertAgent = stmts?.insertAgent ?? sqlite.prepare(`
+    INSERT OR IGNORE INTO agents
+      (id, tenant_id, name, name_key, role, autonomy, status, memory_scope,
+       created_by, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, 'active', 'tenant', 'system', ?, ?)
+  `);
+  insertUser.run(`user_owner_${tenantId}`, tenantId, '老板', now);
+  const builtin = [
+    ['marketing', '营销', 'marketing', 'normal'],
+    ['secretary', '秘书', 'secretary', 'normal'],
+    ['dev', '开发', 'dev', 'normal'],
+    ['audit', '校验', 'audit', 'normal'],
+    ['memory', '记忆', 'memory', 'low'],
+  ] as const;
+  for (const [key, name, role, autonomy] of builtin) {
+    insertAgent.run(`agent_${key}_${tenantId}`, tenantId, name, key, role, autonomy, now, now);
+  }
 }
 
 /** 仅旧 memories 升级时合并重复键；归档后删除旧重复行，保证唯一索引可建立。 */

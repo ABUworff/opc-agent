@@ -105,7 +105,7 @@ export async function writeMemory(
 }
 
 export function readMemory(tenantId: string, filter: { key?: string; category?: MemoryCategory; limit?: number }): MemoryRecordView[] {
-  const clauses = ['tenant_id = ?'];
+  const clauses = ['tenant_id = ?', 'deleted_at IS NULL'];
   const args: unknown[] = [tenantId];
   if (filter.key) { clauses.push('key = ?'); args.push(filter.key); }
   if (filter.category) { clauses.push('category = ?'); args.push(filter.category); }

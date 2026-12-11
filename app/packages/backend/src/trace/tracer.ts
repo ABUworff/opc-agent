@@ -22,6 +22,8 @@ export interface TraceInput {
   error?: string | null;
   latency_ms: number;
   ok: boolean;
+  agent_id?: string | null;
+  run_id?: string | null;
 }
 
 /** 写一条 trace：SQLite + JSONL 双写（JSONL 失败不影响主链路） */
@@ -37,12 +39,13 @@ export function writeTrace(t: TraceInput): TraceRecord {
   tx(() => {
     getDb().sqlite
       .prepare(`INSERT INTO traces
-        (session_id, tenant_id, shard, tool, tier, input, output, error, latency_ms, ok, at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        (session_id, tenant_id, shard, tool, tier, input, output, error, latency_ms, ok, at, agent_id, run_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(
         record.session_id, record.tenant_id, record.shard, record.tool, record.tier,
         safeStringify(record.input), safeStringify(record.output), record.error,
-        record.latency_ms, record.ok ? 1 : 0, record.at
+        record.latency_ms, record.ok ? 1 : 0, record.at,
+        record.agent_id ?? null, record.run_id ?? null,
       );
   });
 

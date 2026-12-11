@@ -3,6 +3,7 @@
  * 职责：初始化 DB → 加载工具 → 启动 HTTP server → 监听关闭信号
  */
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { initDb, closeDb } from './data/db.js';
@@ -12,9 +13,20 @@ import { handleRequest } from './api/routes.js';
 const VERSION = '0.2.0';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = path.resolve(__dirname, '..', '..', '..');
+const IS_PACKAGED = Boolean((process as unknown as { pkg?: unknown }).pkg);
+const PORTABLE = process.env.OPC_PORTABLE === '1';
+// 与 frontend/main/data-root.ts 口径一致：
+// 显式 OPC_DATA_DIR > portable(exe 旁 data) > 安装版 %LOCALAPPDATA%/opc-agent/data > 源码 app/data。
+// 安装版绝不能落到相对 cwd 的 C:\data 或只读的 Program Files。
+const INSTALLED_DATA_ROOT = path.join(
+  process.env.LOCALAPPDATA ?? path.join(os.homedir(), 'AppData', 'Local'),
+  'opc-agent', 'data',
+);
 const DATA_ROOT = process.env.OPC_DATA_DIR
   ? path.resolve(process.env.OPC_DATA_DIR)
-  : path.join(APP_ROOT, 'data');
+  : IS_PACKAGED
+    ? (PORTABLE ? path.join(path.dirname(process.execPath), 'data') : INSTALLED_DATA_ROOT)
+    : path.join(APP_ROOT, 'data');
 const PORT = Number(process.env.OPC_PORT ?? 4317);
 const HOST = process.env.OPC_HOST ?? '127.0.0.1';
 
@@ -49,6 +61,56 @@ async function main(): Promise<void> {
   const { registerWorkflow } = await import('./agents/workflow.js');
   registerWorkflow();
 
+  // 通用 Agent 运行时：真实 OpenAI 兼容工具调用模型；未配置时显式不可用，不用 fake 冒充。
+  const { loadModelSelection } = await import('./agents/model/config.js');
+  const selection = loadModelSelection();
+  if (selection.kind === 'openai-compatible' && selection.config) {
+    const { OpenAiAgentModel, JsonFallbackAgentModel } = await import('./runtime/agent-model.js');
+    const { setAgentModelFactory } = await import('./runtime/agent-loop.js');
+    const nativeModel = new OpenAiAgentModel(selection.config);
+    setAgentModelFactory(() => process.env.OPC_TOOL_CALLING_JSON_FALLBACK === '1'
+      ? new JsonFallbackAgentModel(nativeModel) : nativeModel);
+  }
+
+  const { onWaitResolved, recoverWaits } = await import('./runtime/wait-service.js');
+  const { resumeRunFromWait } = await import('./runtime/agent-loop.js');
+  onWaitResolved(async (waitId, outcome) => {
+    await resumeRunFromWait(waitId, outcome as unknown as Record<string, unknown>);
+  });
+  await recoverWaits().catch((err) => console.error('[wait-recover]', err instanceof Error ? err.message : String(err)));
+  // AC-8/TR-7.1：平台事件 → 持久化等待桥接；replay 补唤醒重启前错过的终态事件。
+  const { startWaitEventBridge } = await import('./runtime/wait-bridge.js');
+  const stopWaitEventBridge = startWaitEventBridge({ replay: true });
+  // AC-5/6：对账崩溃遗留的 run，并周期兜住 fire-and-forget 丢失的审批/等待续跑。
+  const { recoverRuns, startRunRecoveryScheduler } = await import('./runtime/agent-loop.js');
+  const runRecovery = await recoverRuns().catch((err) => {
+    console.error('[run-recover]', err instanceof Error ? err.message : String(err));
+    return null;
+  });
+  if (runRecovery && runRecovery.scanned > 0) {
+    console.log(`[run-recover] scanned=${runRecovery.scanned} canceled=${runRecovery.canceled}`
+      + ` failed=${runRecovery.failed} resumed=${runRecovery.resumed}`
+      + ` waiting=${runRecovery.waiting} errors=${runRecovery.errors}`);
+  }
+  const stopRunRecovery = startRunRecoveryScheduler(30_000);
+  const { recoverSwarms } = await import('./swarm/service.js');
+  const swarmRecovery = recoverSwarms();
+  if (swarmRecovery.scanned > 0) {
+    console.log(`[swarm-recover] scanned=${swarmRecovery.scanned} changed=${swarmRecovery.changed}`);
+  }
+  const { startHeartbeatScheduler, recoverHeartbeats } = await import('./runtime/heartbeat-service.js');
+  const { startAgentRun } = await import('./runtime/agent-loop.js');
+  await recoverHeartbeats().catch((err) => console.error('[heartbeat-recover]', err instanceof Error ? err.message : String(err)));
+  startHeartbeatScheduler({
+    trigger: async ({ heartbeat }) => {
+      await startAgentRun({
+        tenantId: heartbeat.tenant_id, agentId: heartbeat.agent_id,
+        input: { kind: 'heartbeat', heartbeat_id: heartbeat.id, action: heartbeat.action },
+        idempotencyKey: `heartbeat:${heartbeat.id}:${heartbeat.runs + 1}`,
+      });
+    },
+  });
+
   // 启动即写一条系统 trace，证明 trace 链路可用
   const { writeTrace } = await import('./trace/tracer.js');
   writeTrace({
@@ -66,6 +128,9 @@ async function main(): Promise<void> {
   const server = http.createServer((req, res) => {
     void handleRequest(req, res, { version: VERSION });
   });
+  // 长审核/工具调用后，undici 可能复用空闲连接；默认 5s keepAlive 关闭会偶发 ECONNRESET。
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
 
   server.listen(PORT, HOST, () => {
     console.log(`[backend] opc-agent v${VERSION} listening on http://${HOST}:${PORT}`);
@@ -75,6 +140,8 @@ async function main(): Promise<void> {
 
   const shutdown = () => {
     server.close(() => {
+      stopWaitEventBridge();
+      stopRunRecovery();
       closeDb();
       console.log('[backend] shutdown clean');
       process.exit(0);

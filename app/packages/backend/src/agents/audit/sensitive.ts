@@ -32,13 +32,22 @@ interface Rule {
 
 const MOBILE = /(?<![\dA-Za-z])(?:\+?86[- ]?)?1[3-9]\d(?:[- ]?\d){8}(?![\dA-Za-z])/g;
 const EMAIL = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9.-])/g;
-const LANDLINE = /(?<![\dA-Za-z])0\d{2,3}[- ]?\d{7,8}(?![\dA-Za-z])/g;
+// 前后都不能紧邻十六进制/连字符：UUID 段、长 hex id、时间戳片段不应被当成座机号。
+const LANDLINE = /(?<![\dA-Za-z-])0\d{2,3}[- ]?\d{7,8}(?![\dA-Za-z-])/g;
 const ID_CARD = /(?<![0-9A-Za-z])\d{17}[\dXx](?![0-9A-Za-z])/g;
 const BANK_CARD = /(?<![\dA-Za-z-])(?:\d[ -]?){15,19}(?![\dA-Za-z-])/g;
 const LABELED_CONTACT = /(?:微信|微信号|wechat|qq|QQ|联系电话|手机号|手机号码|电话|邮箱|住址|地址)\s*(?:是|为|：|:|=)\s*([^\s,，;；。|]{4,80})/g;
 const LABELED_SECRET = /(?:^|[^A-Za-z0-9])(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|密码|口令|密钥|令牌)\s*(?:是|为|：|:|=)\s*(['"]?)([^\s'";，。]{6,200})\1/gi;
 const BEARER = /\bBearer\s+([A-Za-z0-9._~+/-]{12,500}=*)/gi;
 const SK_KEY = /\bsk-[A-Za-z0-9_-]{12,200}\b/g;
+const AWS_ACCESS_KEY = /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g;
+const GITHUB_TOKEN = /\bgh[pousr]_[A-Za-z0-9]{20,}\b/g;
+const SLACK_TOKEN = /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g;
+const STRIPE_KEY = /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b/g;
+const GOOGLE_API_KEY = /\bAIza[0-9A-Za-z_-]{30,}\b/g;
+const JWT_TOKEN = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
+const PRIVATE_KEY_BLOCK = /-----BEGIN (?:[A-Z0-9 ]*)PRIVATE KEY-----/g;
+const URL_CREDENTIALS = /\b[a-z][a-z0-9+.-]*:\/\/[^\s:/@]{1,64}:[^\s@/]{1,128}@[^\s/]+/gi;
 
 const RULES: Rule[] = [
   { id: 'MOBILE', category: 'contact', message: '疑似中国大陆手机号码', re: MOBILE, validate: (v) => /^1[3-9]\d{9}$/.test(v.replace(/\D/g, '')) },
@@ -72,6 +81,14 @@ const RULES: Rule[] = [
   },
   { id: 'BEARER', category: 'credential', message: '疑似 Bearer 访问令牌', re: BEARER, value: (m) => m[1]! },
   { id: 'API_KEY', category: 'credential', message: '疑似 API 私钥', re: SK_KEY },
+  { id: 'AWS_ACCESS_KEY', category: 'credential', message: '疑似 AWS 访问密钥', re: AWS_ACCESS_KEY },
+  { id: 'GITHUB_TOKEN', category: 'credential', message: '疑似 GitHub 令牌', re: GITHUB_TOKEN },
+  { id: 'SLACK_TOKEN', category: 'credential', message: '疑似 Slack 令牌', re: SLACK_TOKEN },
+  { id: 'STRIPE_KEY', category: 'credential', message: '疑似 Stripe 密钥', re: STRIPE_KEY },
+  { id: 'GOOGLE_API_KEY', category: 'credential', message: '疑似 Google API 密钥', re: GOOGLE_API_KEY },
+  { id: 'JWT_TOKEN', category: 'credential', message: '疑似 JWT 访问令牌', re: JWT_TOKEN },
+  { id: 'PRIVATE_KEY', category: 'credential', message: '疑似 PEM 私钥块', re: PRIVATE_KEY_BLOCK },
+  { id: 'URL_CREDENTIALS', category: 'credential', message: 'URL 内嵌账号密码', re: URL_CREDENTIALS },
 ];
 
 const MAX_TEXT_BYTES = 1024 * 1024;
@@ -205,7 +222,11 @@ export function redactSensitiveValue<T>(value: T): T {
   return walk(value, 0) as T;
 }
 
+/** resume_token 是等待/问答的幂等句柄，不是凭据；其值本身仍会过正则规则。 */
+const SAFE_HANDLE_KEYS = /^(?:resume_token|wait_handle)$/i;
+
 function isSecretKey(key: string): boolean {
+  if (SAFE_HANDLE_KEYS.test(key)) return false;
   return /(?:^|[_-])(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)(?:$|[_-])|密码|口令|密钥|令牌/i.test(key);
 }
 

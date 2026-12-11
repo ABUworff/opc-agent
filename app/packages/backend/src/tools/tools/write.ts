@@ -40,6 +40,16 @@ export const tool: ToolDefinition<In, Out> = {
     { code: 'E_AUDIT_STORE_PROTECTED', meaning: '审核规则/记录/报告只能由审核分片写入，通用 write 仅可写 audit/staging' },
   ],
   retryable: false,
+  family: 'file',
+  risk: 'medium',
+  sideEffects: 'write',
+  idempotent: true,
+  approval: 'policy',
+  rateLimit: { per_minute: 120, concurrency: 2 },
+  timeoutMs: 30_000,
+  exposures: ['agent', 'http', 'internal'],
+  permissions: ['fs.write'],
+  limits: { max_bytes: 25 * 1024 * 1024 },
   run: async (input, ctx) => {
     const root = tenantDir(getDb().dataRoot, ctx.tenantId);
     const target = await guardPath(input.path, root);

@@ -4,7 +4,7 @@
  */
 import path from 'node:path';
 import { tenantDir, tenantArtifactsDir, tenantReviewDir, tenantMemoryDir, assertInside } from '@opc-agent/shared';
-import { ensureDir, getDb, isInside } from './db.js';
+import { ensureDir, getDb, isInside, provisionTenant } from './db.js';
 
 export interface TenantInfo {
   tenant_id: string;
@@ -27,8 +27,8 @@ export function ensureTenant(dataRoot: string, tenantId: string): TenantInfo {
   const memory = tenantMemoryDir(dataRoot, tenantId);
   for (const dir of [root, artifacts, review, memory]) ensureDir(dir);
 
-  // 双保险之一：数据库侧登记租户标记（不建 tenants 表，用 sessions 的 tenant_id 字段体现）
-  // T1 只需目录存在即可视为租户已就绪。
+  // 新租户首次使用时幂等补齐 owner 与内置员工；旧租户在 initDb 迁移时补齐。
+  provisionTenant(getDb().sqlite, tenantId);
   return { tenant_id: tenantId, data_dir: root, dirs: { artifacts, review, memory } };
 }
 

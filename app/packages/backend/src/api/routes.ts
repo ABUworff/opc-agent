@@ -14,6 +14,7 @@ import {
 } from '@opc-agent/shared';
 import { queryTraces } from '../trace/tracer.js';
 import { getSession, createSession } from '../session/session.js';
+import { ensureOwnerConsoleSession, OWNER_CONSOLE_SESSION_ALIAS } from './owner-session.js';
 import { ensureTenant } from '../data/tenant.js';
 import { getDb } from '../data/db.js';
 import { eventQueue } from '../trigger/queue.js';
@@ -30,7 +31,24 @@ const validateSimulateOutreach = ajv.compile(SimulateOutreachInput);
  * 系统 / 审核 / 记忆工具（trace_write、checkpoint_write、send_message、audit_check、memory_* …）
  * 只能通过各自内部接口调用，避免外部请求伪造 trace/checkpoint/消息等内部状态。
  */
-const HTTP_EXPOSED_TOOLS = new Set(['read', 'write', 'glob', 'grep', 'pwsh', 'cu']);
+const HTTP_EXPOSED_TOOLS = new Set([
+  'read', 'write', 'edit', 'glob', 'grep', 'pwsh', 'cu',
+  'create_agent', 'create_group', 'group_add_member', 'group_remove_member',
+  'group_list_members', 'group_send', 'group_read', 'group_update',
+  'dm_send', 'dm_read', 'dm_list', 'dm_mark_read',
+  'task_create', 'create_task', 'task_update', 'task_list', 'task_cancel', 'task_complete',
+  'goal_create', 'create_goal', 'goal_update', 'goal_list',
+  'plan_create', 'create_plan', 'plan_update', 'plan_get', 'plan_step_complete',
+  'request_approval', 'approval_status', 'whoami', 'owner_notify', 'owner_ask',
+  'memory_search', 'memory_list', 'memory_forget', 'budget_status',
+  'wait_for_event', 'wait_for_task', 'wait_for_agent', 'sleep',
+  'heartbeat_register', 'heartbeat_cancel', 'heartbeat_list',
+  'swarm_spawn', 'swarm_status', 'swarm_wait', 'swarm_aggregate', 'swarm_cancel',
+  'skill_list', 'skill_get', 'skill_install', 'skill_enable', 'skill_disable',
+  'plugin_list', 'plugin_install', 'plugin_enable', 'plugin_disable',
+  'tool_search', 'tool_describe', 'tool_invoke',
+  'web_search', 'fetch_url', 'browser',
+]);
 const TENANT_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 
 export interface RouteContext {
@@ -46,6 +64,7 @@ const routes: Record<string, Partial<Record<string, Route>>> = {
         ok: true,
         service: 'opc-agent-backend',
         version: ctx.version,
+        data_root: getDb().dataRoot,
         node: process.version,
         time: new Date().toISOString(),
       } satisfies HealthOutput);
@@ -83,6 +102,8 @@ const routes: Record<string, Partial<Record<string, Route>>> = {
         tenantId: input.tenant_id,
         tenantDir: path.join(getDb().dataRoot, 'tenants', input.tenant_id),
         shard: 'system',
+        // 内部固定工作流：身份只来自本机入口，不继承调用方 actor。
+        trustedInternal: true,
         maxRetries: 0,
       });
       if (!result.ok) {
@@ -350,6 +371,7 @@ const routes: Record<string, Partial<Record<string, Route>>> = {
         tenantId: body.tenant_id,
         tenantDir: path.join(getDb().dataRoot, 'tenants', body.tenant_id),
         shard: 'audit',
+        trustedInternal: true,
         maxRetries: 0,
       });
       sendJson(res, result.ok ? 200 : 400, result);
@@ -419,7 +441,7 @@ const routes: Record<string, Partial<Record<string, Route>>> = {
         }, {
           sessionId: body.session_id, tenantId: body.tenant_id,
           tenantDir: path.join(getDb().dataRoot, 'tenants', body.tenant_id, 'memory'),
-          shard: 'memory', maxRetries: 0,
+          shard: 'memory', trustedInternal: true, maxRetries: 0,
         });
         if (!memoryResult.ok) {
           memoryWarning = `${memoryResult.error.code}: ${memoryResult.error.message}`;
@@ -471,7 +493,7 @@ const routes: Record<string, Partial<Record<string, Route>>> = {
       const result = await invokeByName('memory_message', body.input ?? {}, {
         sessionId: body.session_id, tenantId: body.tenant_id,
         tenantDir: path.join(getDb().dataRoot, 'tenants', body.tenant_id, 'memory'),
-        shard: 'memory', maxRetries: 0,
+        shard: 'memory', trustedInternal: true, maxRetries: 0,
       });
       sendJson(res, result.ok ? 200 : 400, result);
     },
@@ -486,7 +508,7 @@ const routes: Record<string, Partial<Record<string, Route>>> = {
         sendJson(res, 400, { error: { code: 'E_MISSING_FILTER', message: 'tool / session_id / tenant_id 必填' } });
         return;
       }
-      // 只暴露外部基础工具；内部系统/审核/记忆工具走各自接口，禁止借本入口伪造内部状态。
+      // 仅显式列入 HTTP 目录的工具可由 owner 控制台调用；agent 身份必须走受控运行时/API。
       if (!HTTP_EXPOSED_TOOLS.has(body.tool)) {
         sendJson(res, 400, {
           error: {
@@ -496,8 +518,28 @@ const routes: Record<string, Partial<Record<string, Route>>> = {
         });
         return;
       }
+      // tenant_id 先校验：owner 控制台 session 是按租户持久化的，伪租户不能建会话/写 settings。
+      if (!TENANT_ID_PATTERN.test(body.tenant_id)) {
+        sendJson(res, 400, { error: { code: 'E_TENANT_ID_INVALID', message: 'tenant_id 必填且只能含字母数字 _-' } });
+        return;
+      }
+      /**
+       * owner 控制台别名：前端沿用 `session_id: 'owner-console'`，入口把它换成该租户真实持久化 session。
+       * 只有本机 owner 入口（回环地址或持有控制令牌）才能做这个映射；其他来源按原样严格校验归属，
+       * 否则任意远端调用方都能借用 owner 会话写 trace/消息。
+       */
+      let sessionId = body.session_id;
+      let ownerConsole = false;
+      if (sessionId === OWNER_CONSOLE_SESSION_ALIAS) {
+        if (!isLocalOwnerEntry(req)) {
+          sendJson(res, 403, { error: { code: 'E_LOCAL_ONLY', message: 'owner 控制台会话只允许本机回环/控制令牌入口使用' } });
+          return;
+        }
+        sessionId = ensureOwnerConsoleSession(body.tenant_id);
+        ownerConsole = true;
+      }
       // 强制校验 session 归属，防跨租户调用工具
-      const session = getSession(body.session_id, body.tenant_id);
+      const session = getSession(sessionId, body.tenant_id);
       if (!session) {
         sendJson(res, 404, { error: { code: 'E_SESSION_NOT_FOUND', message: '该 session 不属于此租户或不存在' } });
         return;
@@ -505,11 +547,15 @@ const routes: Record<string, Partial<Record<string, Route>>> = {
       const { dataRoot } = getDb();
       const { invokeByName } = await import('../tools/invoke.js');
       const result = await invokeByName(body.tool, body.input ?? {}, {
-        sessionId: body.session_id,
+        sessionId,
         tenantId: body.tenant_id,
         tenantDir: path.join(dataRoot, 'tenants', body.tenant_id),
+        actor: { type: 'owner', id: 'owner' },
+        agentId: null,
+        trustedInternal: false,
       });
-      sendJson(res, result.ok ? 200 : 400, result);
+      // 响应仍以工具结果为主体；额外回传真实 session_id，前端据此查 trace（不再猜 owner-console）。
+      sendJson(res, result.ok ? 200 : 400, ownerConsole ? { ...result, session_id: sessionId } : result);
     },
   },
   '/api/traces': {
@@ -539,11 +585,20 @@ export async function handleRequest(req: IncomingMessage, res: ServerResponse, c
   const pathname = url.pathname.replace(/\/+$/, '') || '/';
   const method = req.method ?? 'GET';
 
+  // 本机后端只服务 Electron/file:// 与本地开发页；跨站 Origin 一律拒绝，
+  // 避免任意网页通过 127.0.0.1 匿名驱动 owner 能力（写文件/CU/建 Agent）。
+  // req.headers/socket 用可选访问：映射探针会注入不完整的假 req，不能因此变成 500。
+  const origin = req.headers?.origin;
+  if (origin && !isAllowedOrigin(origin)) {
+    sendJson(res, 403, { error: { code: 'E_ORIGIN_FORBIDDEN', message: '仅允许本机应用/本地开发源访问后端' } });
+    return;
+  }
+
   // CORS 预检：必须在唯一入口内处理，不能再注册第二个 request 监听器
   // （双监听器会对同一 OPTIONS 写两次响应头 → ERR_HTTP_HEADERS_SENT 崩溃）
   if (method === 'OPTIONS') {
     res.writeHead(204, {
-      'access-control-allow-origin': '*',
+      ...(origin ? { 'access-control-allow-origin': origin } : {}),
       'access-control-allow-methods': 'GET,POST,OPTIONS',
       'access-control-allow-headers': 'content-type',
     });
@@ -552,33 +607,86 @@ export async function handleRequest(req: IncomingMessage, res: ServerResponse, c
   }
 
   // 精确匹配优先；只有 /api/sessions/<uuid> 形态才回退到动态路由
+  const isPlatform = pathname === '/api/platform' || pathname.startsWith('/api/platform/');
   const isSessionDetail = /^\/api\/sessions\/[^/]+$/.test(pathname);
   const isSessionResume = /^\/api\/sessions\/[^/]+\/resume$/.test(pathname);
   const dynamicKey = isSessionResume ? '/api/sessions/:id/resume'
     : isSessionDetail ? '/api/sessions/:id' : '';
   const key = routes[pathname] ? pathname : dynamicKey;
   const handler = key ? routes[key]?.[method] : undefined;
-  if (!handler) {
+  if (!handler && !isPlatform) {
     sendJson(res, 404, { error: { code: 'E_ROUTE_NOT_FOUND', message: `${method} ${pathname} 不存在` } });
     return;
   }
   try {
-    await handler(req, res, url, ctx);
+    if (isPlatform) {
+      const remote = req.socket?.remoteAddress ?? '';
+      const loopback = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+      const controlToken = process.env.OPC_CONTROL_TOKEN;
+      const tokenOk = !controlToken || req.headers?.['x-opc-control-token'] === controlToken;
+      if (!loopback && !tokenOk) {
+        sendJson(res, 403, { error: { code: 'E_LOCAL_ONLY', message: '平台管理接口仅允许本机回环访问' } });
+        return;
+      }
+      if (!tokenOk) {
+        sendJson(res, 401, { error: { code: 'E_CONTROL_TOKEN_INVALID', message: '控制令牌无效' } });
+        return;
+      }
+      const body = method === 'GET' || method === 'HEAD' ? {} : await readBody(req);
+      const { handlePlatformRoute } = await import('./platform-routes.js');
+      const handled = await handlePlatformRoute({
+        req, res, url, segments: pathname.split('/').filter(Boolean).slice(1), body,
+        actor: { type: 'owner', id: 'owner' },
+      });
+      if (handled) return;
+    }
+    if (handler) await handler(req, res, url, ctx);
+    else if (!res.headersSent) sendJson(res, 404, { error: { code: 'E_ROUTE_NOT_FOUND', message: `${method} ${pathname} 不存在` } });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     const code = /^(E_[A-Z0-9_]+)/.exec(message)?.[1] ?? 'E_INTERNAL';
-    const status = code === 'E_SESSION_NOT_FOUND' || code === 'E_CROSS_TENANT' ? 404
-      : code === 'E_EXISTS' || code === 'E_IDEMPOTENT_CONFLICT' ? 409
-        : code.startsWith('E_SENSITIVE_') || code.startsWith('E_AUDIT_')
-          || code.startsWith('E_PATH_') || code.startsWith('E_TENANT_')
-          || code.startsWith('E_REVIEW_') || code.startsWith('E_MEMORY_')
-          || code.startsWith('E_CHECKPOINT_') || code.startsWith('E_PLAN_')
-          || code.startsWith('E_TASKS_')
-          || code === 'E_SESSION_NOT_EVENT_TARGET'
-          || code === 'E_BODY_TOO_LARGE' || code === 'E_BAD_JSON' ? 400
-          : 500;
-    sendJson(res, status, { error: { code, message } });
+    sendJson(res, httpStatusForCode(code), { error: { code, message } });
   }
+}
+
+/**
+ * 归类错误码 → HTTP 状态：入口异常与工具失败（invoke 返回的 ok:false）共用同一张表，
+ * 避免两处漂移（平台写接口此前只有 400/404，插件/技能状态冲突会被误报成 500）。
+ */
+export function httpStatusForCode(code: string): number {
+  if (code === 'E_NOT_FOUND' || code.endsWith('_NOT_FOUND') || code === 'E_CROSS_TENANT') return 404;
+  if (code === 'E_FORBIDDEN' || code === 'E_PERMISSION_DENIED' || code === 'E_APPROVAL_FORBIDDEN'
+    || code === 'E_LOCAL_ONLY') return 403;
+  if (code === 'E_EXISTS' || code === 'E_IDEMPOTENT_CONFLICT' || code === 'E_EXTENSION_IDEMPOTENT_CONFLICT'
+    || code === 'E_APPROVAL_REQUIRED' || code === 'E_APPROVAL_DECIDED'
+    || code === 'E_APPROVAL_EXECUTION_BUSY') return 409;
+  if (code === 'E_RATE_LIMITED' || code === 'E_CONCURRENCY_LIMITED') return 429;
+  if (code === 'E_BUDGET_EXHAUSTED') return 402;
+  if (code.endsWith('_INVALID') || code === 'E_INVALID_INPUT' || code === 'E_SCHEMA_INVALID'
+    || code === 'E_APPROVAL_HASH_MISMATCH' || code === 'E_APPROVAL_ACTION_MISMATCH'
+    || code.startsWith('E_SENSITIVE_') || code.startsWith('E_AUDIT_')
+    || code.startsWith('E_PATH_') || code.startsWith('E_TENANT_')
+    || code.startsWith('E_REVIEW_') || code.startsWith('E_MEMORY_')
+    || code.startsWith('E_CHECKPOINT_') || code.startsWith('E_PLAN_')
+    || code.startsWith('E_TASKS_') || code.startsWith('E_TOOL_')
+    || code.startsWith('E_EXTENSION_')
+    || code === 'E_SESSION_NOT_EVENT_TARGET'
+    || code === 'E_BODY_TOO_LARGE' || code === 'E_BAD_JSON') return 400;
+  // 技能/插件状态类失败（未启用、未批准、未信任、未安装）是当前状态冲突，不是参数错误。
+  if (code.startsWith('E_SKILL_') || code.startsWith('E_PLUGIN_')) return 409;
+  return 500;
+}
+
+/**
+ * 本机 owner 入口：回环连接，或持有 OPC_CONTROL_TOKEN。
+ * 仅用于判定“能否把 owner-console 别名解析成真实会话”，不改变请求身份（身份恒为本机 owner）。
+ */
+function isLocalOwnerEntry(req: IncomingMessage): boolean {
+  const remote = req.socket.remoteAddress ?? '';
+  const loopback = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+  if (loopback) return true;
+  const controlToken = process.env.OPC_CONTROL_TOKEN;
+  return Boolean(controlToken) && req.headers['x-opc-control-token'] === controlToken;
 }
 
 async function readBody(req: IncomingMessage): Promise<unknown> {
@@ -605,9 +713,20 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'content-length': Buffer.byteLength(payload),
-    'access-control-allow-origin': '*',
-    'access-control-allow-methods': 'GET,POST,OPTIONS',
-    'access-control-allow-headers': 'content-type',
   });
   res.end(payload);
+}
+
+/** file://、Electron 自定义协议、本地开发服务器；其他 Origin 一律视为跨站。 */
+function isAllowedOrigin(origin: string): boolean {
+  if (origin === 'null' || origin === 'file://' || origin.startsWith('file://')) return true;
+  if (origin.startsWith('app://')) return true;
+  try {
+    const url = new URL(origin);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
+    const host = url.hostname;
+    return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
+  } catch {
+    return false;
+  }
 }

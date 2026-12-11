@@ -2,10 +2,17 @@
  * computer-use 可插拔 adapter（T4）
  * 真实执行器（自研 Rust CU / Asctrl）通过 setCuAdapter 注入；未注入时用 mock adapter 跑回归。
  * 这样 CU 的选型不影响上层工具与契约，符合"加工具只加文件、不改其他代码"的分片铁律。
+ *
+ * mock 语义（重要）：mock 只允许「观察」跑通调用链且必须自带 `adapter:'mock'` + `dry_run:true`；
+ * click/type/key/drag/screenshot 这些会真正改变桌面状态的操作在 mock 下**显式失败** E_CU_UNAVAILABLE，
+ * 不返回假坐标、假成功、假截图路径（历史缺陷：假成功会被上层当成真机结果汇报）。
  */
 
 export type CuPermission = 'disabled' | 'readonly' | 'manual' | 'auto';
 export type CuOp = 'observe' | 'click' | 'type' | 'key' | 'screenshot' | 'window' | 'clipboard' | 'drag';
+
+/** 执行器种类：只有这两种真实存在；mock 永远不代表真机。 */
+export type CuAdapterKind = 'mock' | 'relay-mcp';
 
 export interface CuRequest {
   op: CuOp;
@@ -19,6 +26,10 @@ export interface CuResponse {
   result: unknown;
   window?: string;
   imagePath?: string;
+  /** 本次结果由哪个执行器产生；旧 adapter 未提供时由 cu.ts 按 adapter.name 归一。 */
+  adapter?: CuAdapterKind;
+  /** true = 演习结果（mock），不是真机状态，调用方不得当作真实操作结论。 */
+  dryRun?: boolean;
 }
 
 export interface CuAdapter {
@@ -51,24 +62,41 @@ export function assertCuOpSupported(op: CuOp): void {
   if (detail) throw unsupportedOpError(op, detail);
 }
 
-/** 默认 mock adapter：真实走一遍调用链，但不操作真实桌面（演习语义：流程真、数据假） */
+/** mock 下的写类操作统一错误码：执行器不可用，绝不假成功。 */
+export const CU_UNAVAILABLE = 'E_CU_UNAVAILABLE';
+
+function unavailableError(op: CuOp): Error {
+  return new Error(
+    `${CU_UNAVAILABLE}: op=${op} 需要真实 CU 执行器；当前为 mock adapter，`
+    + '不执行桌面操作、不返回假截图或假成功（请接入 relay-cu 或检查 OPC_CU_BINARY）',
+  );
+}
+
+/** 会改变桌面/文档状态的操作集合：mock 下必须显式失败。 */
+const MUTATING_OPS: ReadonlySet<CuOp> = new Set<CuOp>(['click', 'type', 'key', 'drag', 'screenshot']);
+
+/** 默认 mock adapter：只保留「观察」这一条只读链路可跑通，且明确标记 dry_run。 */
 export const mockAdapter: CuAdapter = {
   name: 'mock',
   async execute(req) {
     if (stopped) throw new Error('E_STOPPED: CU 已急停');
     assertCuOpSupported(req.op);
+    if (MUTATING_OPS.has(req.op)) throw unavailableError(req.op);
     switch (req.op) {
       case 'observe':
-        return { result: { windows: [{ title: req.expectedWindow ?? 'MockWindow', focused: true }] }, window: req.expectedWindow ?? 'MockWindow' };
-      case 'screenshot':
-        return { result: { width: 1920, height: 1080 }, imagePath: '/mock/screenshot.png', window: req.expectedWindow ?? 'MockWindow' };
-      case 'click':
-      case 'type':
-      case 'key':
-      case 'drag':
-        return { result: { applied: true, target: req.target ?? null }, window: req.expectedWindow ?? 'MockWindow' };
+        return {
+          // 演习语义：结构真实（调用链、窗口围栏、权限校验都真跑），数据假且标注清楚。
+          result: {
+            windows: [{ title: req.expectedWindow ?? 'mock-window', focused: true }],
+            dry_run: true,
+            note: 'mock adapter：非真机观察结果，仅供链路回归',
+          },
+          window: req.expectedWindow ?? 'mock-window',
+          adapter: 'mock',
+          dryRun: true,
+        };
       default:
-        return { result: {} };
+        throw unavailableError(req.op);
     }
   },
   stop() { stopped = true; },

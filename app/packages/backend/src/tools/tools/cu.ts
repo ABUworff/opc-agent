@@ -6,7 +6,8 @@
  */
 import type { ToolDefinition } from '@opc-agent/shared';
 import { CuInput, CuOutput } from '@opc-agent/shared';
-import { assertCuOpSupported, getCuAdapter, type CuPermission, type CuOp } from './cu-adapter.js';
+import { assertCuOpSupported, getCuAdapter, type CuAdapterKind, type CuPermission, type CuOp } from './cu-adapter.js';
+import { getSessionPermission, isStopped } from './cu-policy.js';
 
 interface In {
   op: CuOp;
@@ -22,6 +23,10 @@ interface Out {
   window?: string;
   imagePath?: string;
   permission: string;
+  /** 产生本次结果的执行器：mock 表示演习，绝不代表真机操作成功。 */
+  adapter: CuAdapterKind;
+  /** mock 下为 true：结果是演习数据，不是真机状态。 */
+  dry_run?: boolean;
 }
 
 /** 只读 op 集合：readonly 权限下仅允许这些 */
@@ -51,6 +56,7 @@ export const tool: ToolDefinition<In, Out> = {
     { code: 'E_STOPPED', meaning: 'CU 已急停' },
     { code: 'E_PERMISSION_DENIED', meaning: '权限不足或权限级别非法' },
     { code: 'E_CU_OP_UNSUPPORTED', meaning: 'relay-cu 未提供该操作（window/clipboard 等），显式失败' },
+    { code: 'E_CU_UNAVAILABLE', meaning: '没有真实 CU 执行器（mock 下写类操作）——不执行、不假成功、不返回假截图' },
     { code: 'E_CU_SPAWN', meaning: 'cu-server 无法启动或 stdio 不可用' },
     { code: 'E_CU_INIT', meaning: 'MCP initialize/tools-list 握手失败' },
     { code: 'E_CU_EXIT', meaning: 'cu-server 进程意外退出' },
@@ -62,12 +68,20 @@ export const tool: ToolDefinition<In, Out> = {
     { code: 'E_CU_STALE_REF', meaning: '元素 ref 属于过期快照（StaleRef）' },
   ],
   retryable: false,
-  run: async (input) => {
+  risk: 'high', sideEffects: 'execution', idempotent: false, approval: 'policy',
+  exposures: ['agent', 'http', 'internal'], timeoutMs: 90_000,
+  needsApproval: (input) => !READONLY_OPS.has(input.op),
+  run: async (input, ctx) => {
     const adapter = getCuAdapter();
-    const permission = input.permission ?? sessionPermission;
+    // 请求不能自行提升权限：只允许在已授予级别内进一步收紧。
+    // trustedInternal 只表示内部固定工作流，不授权跳过持久化 CU 权限。
+    const granted = getSessionPermission(ctx.tenantId, ctx.sessionId, ctx.agentId ?? '');
+    const requested = input.permission ?? granted;
+    const rank: Record<CuPermission, number> = { disabled: 0, readonly: 1, manual: 2, auto: 3 };
+    const permission = rank[requested] > rank[granted] ? granted : requested;
 
-    // 1. 急停优先
-    if (adapter.isStopped()) throw new Error('E_STOPPED: CU 已急停，需显式恢复');
+    // 1. 急停优先（适配器进程状态 + 数据库持久化全局/会话急停）
+    if (adapter.isStopped() || isStopped(ctx.tenantId, ctx.sessionId)) throw new Error('E_STOPPED: CU 已急停，需显式恢复');
     // 2. 能力校验：relay-cu 没有 window/clipboard，必须显式失败，不能落回 observe 冒充成功
     assertCuOpSupported(input.op);
     // 3. 权限四级
@@ -91,12 +105,21 @@ export const tool: ToolDefinition<In, Out> = {
       throw new Error(`E_WINDOW_MISMATCH: 前台窗口 ${response.window} ≠ 围栏 ${input.expectedWindow}`);
     }
 
+    // 执行器来源必须随结果一起返回：mock 的结果只能被当作演习，不能被上层当成真机成功。
+    const kind: CuAdapterKind = response.adapter ?? (adapter.name === 'mock' ? 'mock' : 'relay-mcp');
+    const dryRun = response.dryRun === true || kind === 'mock';
+    if (kind === 'mock' && !READONLY_OPS.has(input.op)) {
+      // 兜底：任何 adapter 自称 mock 却对写类 op 返回了结果，都按不可用处理（绝不放行假成功）。
+      throw new Error(`E_CU_UNAVAILABLE: op=${input.op} 在 mock adapter 下不允许返回成功结果`);
+    }
     return {
       op: input.op,
       result: response.result,
       window: response.window,
       imagePath: response.imagePath,
       permission,
+      adapter: kind,
+      ...(dryRun ? { dry_run: true } : {}),
     };
   },
 };

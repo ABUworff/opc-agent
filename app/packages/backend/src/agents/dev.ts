@@ -98,6 +98,8 @@ export async function handleDev(event: DomainEvent): Promise<Record<string, unkn
       tenantId: event.tenant_id,
       tenantDir: path.join(dataRoot, 'tenants', event.tenant_id),
       shard: 'audit',
+      // 部门固定工作流：身份来自事件队列，不接受外部 actor。
+      trustedInternal: true,
       maxRetries: 0,
     }),
     {
@@ -166,6 +168,7 @@ export async function handleDev(event: DomainEvent): Promise<Record<string, unkn
       tenantId: event.tenant_id,
       tenantDir: path.join(dataRoot, 'tenants', event.tenant_id),
       shard: 'dev',
+      trustedInternal: true,
       maxRetries: 0,
     });
     if (!written.ok) {
