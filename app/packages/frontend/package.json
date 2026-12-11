@@ -1,6 +1,6 @@
 {
   "name": "@opc-agent/frontend",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "license": "MIT",
   "author": "opc-agent",
@@ -12,7 +12,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@opc-agent/shared": "0.2.0"
+    "@opc-agent/shared": "0.3.0"
   },
   "devDependencies": {
     "@electron-forge/cli": "8.0.1",
