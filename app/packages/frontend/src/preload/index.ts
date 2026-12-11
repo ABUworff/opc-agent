@@ -117,6 +117,9 @@ async function request<T>(pathname: string, init?: RequestInit): Promise<T> {
   return body as T;
 }
 
+/** 主窗消息页主体要读的三个业务列表端点：只读放行，且必须排除 /api/sessions/<id> 这类子路径。 */
+const READONLY_API_PATH = /^\/api\/(sessions|artifacts|reviews)(\?|$)/;
+
 const api = {
   health: () => request<{ ok: boolean; version: string; service: string }>('/api/health'),
   createSession: (tenantId: string) => request<{ session_id: string; tenant_id: string }>('/api/sessions', {
@@ -165,10 +168,16 @@ const api = {
         method: 'POST', body: JSON.stringify({ tenant_id: tenantId }),
       }
     ),
-  /** 通用平台 API：只允许 /api/platform/ 与 /api/tools/ 路径，token 不进入 renderer。 */
+  /**
+   * 通用平台 API：默认只允许 /api/platform/ 与 /api/tools/ 路径，token 不进入 renderer。
+   * 主窗消息页主体要读会话 / 产物 / 复核：这三个列表端点按只读放行且只认 GET，
+   * 写操作（决定复核、建会话）仍走上面那几个专用方法，不给 renderer 留第二条写路径。
+   */
   platform: (pathname: string, init?: { method?: string; body?: unknown }) => {
+    const method = (init?.method ?? 'GET').toUpperCase();
     const safePath = pathname.startsWith('/api/platform/') || pathname.startsWith('/api/tools/');
-    if (!safePath || pathname.includes('..')) return Promise.reject(bridgeFailure('非法 API 路径', 'E_BRIDGE_PATH'));
+    const readOnlyPath = method === 'GET' && READONLY_API_PATH.test(pathname);
+    if ((!safePath && !readOnlyPath) || pathname.includes('..')) return Promise.reject(bridgeFailure('非法 API 路径', 'E_BRIDGE_PATH'));
     return request<unknown>(pathname, {
       method: init?.method ?? 'GET',
       ...(init?.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
