@@ -89,6 +89,14 @@ const result = {
   bytes: 0,
   port: options.port,
   base_url: baseUrl,
+  // 随产物发布的验证记录自带这条声明：本文件的 sha256 只证明「被测的就是发出去的那一份」，
+  // 不证明「别人能重建出同一个字节」。详见 SECURITY.md「发布产物不可逐字节复现」。
+  reproducibility: {
+    byte_reproducible: false,
+    reason: 'pkg SEA 打包会写入非确定内容：同一份源码连续重建得到不同 sha256，字节数一致',
+    sha256_semantics: '用于校验下载完整性／证明被测产物与发布产物一致；不代表可重现构建',
+    discipline: '构建一次 → 验证 → 打包 → 不再重建',
+  },
   verification_root: verificationRoot,
   data_dir: dataDir,
   native_cache_dir: nativeCacheDir,
